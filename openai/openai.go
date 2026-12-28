@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,7 +14,7 @@ import (
 const (
 	defaultBaseURL = "https://api.openai.com/v1"
 	defaultName    = "openai"
-	userAgent      = "ai-sdk-go/openai/" + Version
+	userAgent      = "ai-sdk-openai/" + Version
 )
 
 // Version is the package version used in the User-Agent header.
@@ -47,28 +48,44 @@ type ProviderSettings struct {
 	MaxErrorResponseBytes       int64
 	FileIDPrefixes              []string
 	PassThroughUnsupportedFiles bool
+	// SupportsWebSearchSourcesInclude lets providers disable the automatic
+	// web_search_call.action.source include (nil means supported).
+	SupportsWebSearchSourcesInclude *bool
+	// DownloadFetch, when set, is used for media downloads; nil falls back
+	// to the provider's regular fetch behavior.
+	DownloadFetch Fetcher
+	// APIKeyResolver, when set, is called before each request to resolve
+	// the API key (supporting async credential lookup and key rotation),
+	// overriding the static APIKey header. An explicit Authorization
+	// header in Headers or per-request still wins over the resolved key.
+	APIKeyResolver func(ctx context.Context) (string, error)
 }
 
 type openaiProvider struct {
-	compat                      openaicompatible.Provider
-	apiKey                      string
-	organization                string
-	project                     string
-	baseURL                     string
-	fetch                       Fetcher
-	generateID                  IDGenerator
-	logger                      Logger
-	retry                       RetryOptions
-	maxResponseBodyBytes        int64
-	maxErrorResponseBytes       int64
-	err                         error
-	files                       Files
-	skills                      Skills
-	realtime                    ExperimentalRealtimeFactory
-	tools                       openaiTools
-	headers                     http.Header
-	fileIDPrefixes              []string
-	passThroughUnsupportedFiles bool
+	compat                          openaicompatible.Provider
+	apiKey                          string
+	organization                    string
+	project                         string
+	baseURL                         string
+	fetch                           Fetcher
+	generateID                      IDGenerator
+	logger                          Logger
+	retry                           RetryOptions
+	maxResponseBodyBytes            int64
+	maxErrorResponseBytes           int64
+	err                             error
+	files                           Files
+	skills                          Skills
+	batch                           Batch
+	realtime                        ExperimentalRealtimeFactory
+	tools                           openaiTools
+	headers                         http.Header
+	fileIDPrefixes                  []string
+	passThroughUnsupportedFiles     bool
+	supportsWebSearchSourcesInclude *bool
+	downloadFetch                   Fetcher
+	apiKeyResolver                  func(ctx context.Context) (string, error)
+	explicitAuthHeader              bool
 }
 
 // CreateOpenAI creates an OpenAI provider.
@@ -102,10 +119,14 @@ func CreateOpenAI(settings ProviderSettings) Provider {
 		headers.Set("OpenAI-Project", settings.Project)
 	}
 	headers.Set("User-Agent", userAgent)
+	explicitAuthHeader := false
 	for k, values := range settings.Headers {
 		headers.Del(k)
 		for _, v := range values {
 			headers.Add(k, v)
+		}
+		if strings.EqualFold(k, "Authorization") && len(values) > 0 {
+			explicitAuthHeader = true
 		}
 	}
 
@@ -146,7 +167,7 @@ func CreateOpenAI(settings ProviderSettings) Provider {
 	}
 	if baseURLErr != nil {
 		p.err = baseURLErr
-	} else if apiKey == "" {
+	} else if apiKey == "" && settings.APIKeyResolver == nil {
 		p.err = ErrMissingAPIKey
 	}
 	p.fileIDPrefixes = settings.FileIDPrefixes
@@ -154,8 +175,13 @@ func CreateOpenAI(settings ProviderSettings) Provider {
 		p.fileIDPrefixes = []string{"file-"}
 	}
 	p.passThroughUnsupportedFiles = settings.PassThroughUnsupportedFiles
+	p.supportsWebSearchSourcesInclude = settings.SupportsWebSearchSourcesInclude
+	p.downloadFetch = settings.DownloadFetch
+	p.apiKeyResolver = settings.APIKeyResolver
+	p.explicitAuthHeader = explicitAuthHeader
 	p.files = newFilesClient(p)
 	p.skills = newSkillsClient(p)
+	p.batch = newBatchClient(p)
 	p.realtime = newRealtimeFactory(p)
 	p.tools = openaiTools{}
 	return p

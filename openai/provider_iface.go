@@ -33,10 +33,19 @@ type Provider interface {
 	Transcription(modelID string) TranscriptionModel
 	TranscriptionModel(modelID string) TranscriptionModel
 	Translation(modelID string) TranslationModel
+	DecisionModel(modelID string) DecisionModel
+	// EvaluationModel is a deprecated alias for DecisionModel.
+	EvaluationModel(modelID string) DecisionModel
+	ExtractionModel(modelID string) ExtractionModel
+	Extraction(modelID string) ExtractionModel
 
 	// File & skill upload.
 	Files() Files
 	Skills() Skills
+
+	// Batch processing.
+	Batch() Batch
+	Batches() Batch
 
 	// Realtime.
 	ExperimentalRealtime() ExperimentalRealtimeFactory
@@ -103,6 +112,8 @@ type ImageModel interface {
 	ModelID() string
 	Provider() string
 	MaxImagesPerCall() int
+	SupportsFileInputs() *bool
+	SupportsMaskInputs() *bool
 	DoGenerate(ctx context.Context, opts ImageGenerateOptions) (*ImageGenerateResult, error)
 }
 
@@ -150,6 +161,8 @@ type Files interface {
 	// DeleteFile deletes a file (DELETE /files/{id}), reporting the
 	// server's deleted flag.
 	DeleteFile(ctx context.Context, fileID string) (bool, error)
+	// ListFiles lists files (GET /files), optionally filtered by purpose.
+	ListFiles(ctx context.Context, opts ListFilesOptions) (*ListFilesResult, error)
 }
 
 // Skills is the openai Skills API surface.
@@ -157,9 +170,23 @@ type Skills interface {
 	UploadSkill(ctx context.Context, opts SkillsUploadOptions) (*SkillsUploadResult, error)
 }
 
+// Batch is the openai Batch API surface.
+type Batch interface {
+	CreateBatch(ctx context.Context, opts CreateBatchOptions) (*BatchInfo, error)
+	RetrieveBatch(ctx context.Context, batchID string) (*BatchInfo, error)
+	ListBatches(ctx context.Context, opts ListBatchesOptions) (*ListBatchesResult, error)
+	CancelBatch(ctx context.Context, batchID string) (*BatchInfo, error)
+	DownloadBatchResults(ctx context.Context, batchID string, outputFileID string) ([]BatchResultLine, error)
+}
+
 // ExperimentalRealtimeFactory creates Realtime models and mints client secrets.
 type ExperimentalRealtimeFactory interface {
 	RealtimeModel(modelID string) RealtimeModel
+	// RealtimeModelAPI routes explicitly to the "live" or "realtime" API
+	// (mirrors upstream experimental_realtime(modelId, { api })).
+	RealtimeModelAPI(modelID, api string) RealtimeModel
+	// LiveRealtimeModel returns a Live model with Live-specific helpers.
+	LiveRealtimeModel(modelID string) LiveRealtimeModel
 	GetToken(opts ClientSecretOptions) (ClientSecretResult, error)
 }
 
@@ -169,6 +196,7 @@ type RealtimeModel interface {
 	Provider() string
 	DoCreateClientSecret(ctx context.Context, opts ClientSecretOptions) (*ClientSecretResult, error)
 	GetWebSocketConfig(opts WebSocketConfigInput) WebSocketConfig
+	GetServerWebSocketConfig(intent string) (WebSocketConfig, error)
 	ParseServerEvent(raw []byte) RealtimeServerEvent
 	SerializeClientEvent(event RealtimeClientEvent) ([]byte, error)
 	BuildSessionConfig(cfg SessionConfig) map[string]any

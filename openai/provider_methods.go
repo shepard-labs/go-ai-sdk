@@ -84,6 +84,26 @@ func (p *openaiProvider) Translation(modelID string) TranslationModel {
 	return newTranslationModel(p, modelID)
 }
 
+// DecisionModel returns an OpenAI native Decisions API model.
+func (p *openaiProvider) DecisionModel(modelID string) DecisionModel {
+	return newDecisionModel(p, modelID)
+}
+
+// EvaluationModel is a deprecated alias for DecisionModel.
+func (p *openaiProvider) EvaluationModel(modelID string) DecisionModel {
+	return p.DecisionModel(modelID)
+}
+
+// ExtractionModel returns a typed field extraction model backed by Responses.
+func (p *openaiProvider) ExtractionModel(modelID string) ExtractionModel {
+	return newExtractionModel(p, modelID)
+}
+
+// Extraction is an alias for ExtractionModel.
+func (p *openaiProvider) Extraction(modelID string) ExtractionModel {
+	return p.ExtractionModel(modelID)
+}
+
 // Files returns the Files API surface.
 func (p *openaiProvider) Files() Files { return p.files }
 

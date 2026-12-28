@@ -395,6 +395,8 @@ type TranscriptionOptions struct {
 	MediaType              string
 	Filename               string
 	Language               *string
+	Languages              []string
+	Keywords               []string
 	Prompt                 *string
 	Temperature            *float64
 	TimestampGranularities []string
@@ -408,8 +410,10 @@ type TranscriptionOptions struct {
 type TranscriptionResult struct {
 	Text             string
 	Segments         []TranscriptionSegment
+	Words            []TranscriptionSegment
 	Language         string
 	Duration         *float64
+	Usage            map[string]any
 	Warnings         []Warning
 	ProviderMetadata ProviderMetadata
 	Request          RequestMetadata
@@ -492,6 +496,7 @@ type WebSocketConfigInput struct {
 type WebSocketConfig struct {
 	URL       string
 	Protocols []string
+	Headers   http.Header
 }
 
 // SessionConfig is the typed Realtime session configuration.
@@ -506,6 +511,9 @@ type SessionConfig struct {
 	TurnDetection            *TurnDetection
 	Tools                    []RealtimeToolDefinition
 	ProviderOptions          ProviderOptions
+	// Intent selects the session mode: "conversation" (default when empty) or
+	// "transcription".
+	Intent string
 }
 
 // AudioFormat is the audio format for Realtime input/output.
@@ -519,6 +527,7 @@ type InputAudioTranscription struct {
 	Model    *string
 	Language *string
 	Prompt   *string
+	Keywords []string
 }
 
 // OutputAudioTranscription configures output audio transcription.

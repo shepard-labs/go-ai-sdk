@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"mime/multipart"
@@ -66,7 +67,11 @@ func (p *openaiProvider) newMultipartStreamRequest(ctx context.Context, path str
 	if err != nil {
 		return nil, err
 	}
-	for k, values := range p.headersForCall(perCall) {
+	callHeaders, err := p.headersForCallCtx(ctx, perCall)
+	if err != nil {
+		return nil, err
+	}
+	for k, values := range callHeaders {
 		for _, v := range values {
 			req.Header.Add(k, v)
 		}
@@ -171,6 +176,43 @@ func (p *openaiProvider) headersForCall(perCall http.Header) http.Header {
 	return headers
 }
 
+// headersForCallCtx is headersForCall plus per-request API key resolution.
+// When an APIKeyResolver is configured it is called with ctx and its key
+// becomes the Authorization header (overriding a static APIKey), unless a
+// non-empty per-call Authorization header (case-insensitive) or an explicit
+// Authorization header in the spread provider Headers is present. A resolver
+// error or an empty/whitespace-only resolved key is returned as an error.
+func (p *openaiProvider) headersForCallCtx(ctx context.Context, perCall http.Header) (http.Header, error) {
+	headers := p.compatHeaders().Clone()
+	hasPerCallAuth := false
+	for k, values := range perCall {
+		if strings.EqualFold(k, "Authorization") && len(values) > 0 {
+			hasPerCallAuth = true
+			break
+		}
+	}
+	if p.apiKeyResolver != nil && !hasPerCallAuth && !p.explicitAuthHeader {
+		key, err := p.apiKeyResolver(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("openai: API key resolver: %w", err)
+		}
+		if strings.TrimSpace(key) == "" {
+			return nil, errors.New("openai: API key resolver returned empty key")
+		}
+		headers.Set("Authorization", "Bearer "+key)
+	}
+	for k, values := range perCall {
+		if len(values) == 0 {
+			continue
+		}
+		headers.Del(k)
+		for _, v := range values {
+			headers.Add(k, v)
+		}
+	}
+	return headers, nil
+}
+
 // compatHeaders reuses the openaicompatible package's headers (which carry
 // auth, org, project, user-agent, plus the user-supplied spread Headers
 // stored on the provider) and returns a clone the openai package
@@ -212,7 +254,11 @@ func (p *openaiProvider) executeBuffered(ctx context.Context, method, path strin
 		if err != nil {
 			return nil, err
 		}
-		for k, values := range p.headersForCall(perCall) {
+		callHeaders, err := p.headersForCallCtx(ctx, perCall)
+		if err != nil {
+			return nil, err
+		}
+		for k, values := range callHeaders {
 			for _, v := range values {
 				req.Header.Add(k, v)
 			}
@@ -264,7 +310,11 @@ func (p *openaiProvider) executeStreamBuffered(ctx context.Context, method, path
 		if err != nil {
 			return nil, err
 		}
-		for k, values := range p.headersForCall(perCall) {
+		callHeaders, err := p.headersForCallCtx(ctx, perCall)
+		if err != nil {
+			return nil, err
+		}
+		for k, values := range callHeaders {
 			for _, v := range values {
 				req.Header.Add(k, v)
 			}

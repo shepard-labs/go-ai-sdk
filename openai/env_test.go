@@ -114,11 +114,18 @@ func TestProviderBaseURLExplicitWinsOverEnv(t *testing.T) {
 func TestProviderUserAgentHeader(t *testing.T) {
 	p := newOpenAIForTest(&recordingFetcher{}, "https://example.test/v1")
 	got := p.compatHeaders().Get("User-Agent")
-	if !strings.HasPrefix(got, "ai-sdk-go/openai/") {
-		t.Errorf("User-Agent = %q, want prefix ai-sdk-go/openai/", got)
+	if !strings.HasPrefix(got, "ai-sdk-openai/") {
+		t.Errorf("User-Agent = %q, want prefix ai-sdk-openai/", got)
+	}
+	if got != "ai-sdk-openai/0.1.0" {
+		t.Errorf("User-Agent = %q, want %q", got, "ai-sdk-openai/0.1.0")
 	}
 	if got != userAgent {
-		t.Errorf("User-Agent = %q, want %q", got, userAgent)
+		t.Errorf("User-Agent = %q, want userAgent const %q", got, userAgent)
+	}
+	// RFC 9110 product token carries a single slash (upstream c2511c1d).
+	if strings.Count(got, "/") != 1 {
+		t.Errorf("User-Agent = %q, want exactly one '/' product separator", got)
 	}
 }
 

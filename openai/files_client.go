@@ -220,6 +220,65 @@ func (c *openaiFilesClient) DeleteFile(ctx context.Context, fileID string) (bool
 	return raw.Deleted, nil
 }
 
+// ListFilesOptions carries parameters for listing files.
+type ListFilesOptions struct {
+	Limit   *int
+	After   string
+	Purpose string
+}
+
+// ListFilesResult is one page of files from GET /files.
+type ListFilesResult struct {
+	Files   []FilesUploadResult
+	HasMore bool
+	FirstID string
+	LastID  string
+}
+
+// ListFiles lists files (GET /files?limit=&after=&purpose=).
+func (c *openaiFilesClient) ListFiles(ctx context.Context, opts ListFilesOptions) (*ListFilesResult, error) {
+	if c.provider.err != nil {
+		return nil, c.provider.err
+	}
+	query := url.Values{}
+	if opts.Limit != nil {
+		query.Set("limit", strconv.Itoa(*opts.Limit))
+	}
+	if opts.After != "" {
+		query.Set("after", opts.After)
+	}
+	if opts.Purpose != "" {
+		query.Set("purpose", opts.Purpose)
+	}
+	path := endpointFiles
+	if encoded := query.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	resp, err := c.provider.executeBuffered(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Data    []filesAPIResponse `json:"data"`
+		HasMore bool               `json:"has_more"`
+		FirstID string             `json:"first_id"`
+		LastID  string             `json:"last_id"`
+	}
+	if err := json.Unmarshal(resp.Body, &raw); err != nil {
+		return nil, InvalidResponseDataError{Message: "failed to parse files response: " + err.Error()}
+	}
+	result := &ListFilesResult{
+		Files:   make([]FilesUploadResult, 0, len(raw.Data)),
+		HasMore: raw.HasMore,
+		FirstID: raw.FirstID,
+		LastID:  raw.LastID,
+	}
+	for _, item := range raw.Data {
+		result.Files = append(result.Files, *mapFilesResponse(item, "", ""))
+	}
+	return result, nil
+}
+
 // filesFilePath escapes a file ID into its /files/{id} path.
 func filesFilePath(fileID string) string {
 	return endpointFiles + "/" + url.PathEscape(fileID)
