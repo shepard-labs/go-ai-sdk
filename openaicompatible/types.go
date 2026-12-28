@@ -202,6 +202,7 @@ type StreamOptions struct {
 // EmbedOptions carries parameters for an embedding call.
 type EmbedOptions struct {
 	Values          []string
+	Dimensions      *int
 	Headers         http.Header
 	ProviderOptions ProviderOptions
 }

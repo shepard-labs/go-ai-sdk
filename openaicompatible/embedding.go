@@ -28,6 +28,9 @@ func (m *openAICompatibleEmbeddingModel) DoEmbed(ctx context.Context, opts Embed
 		"input":           append([]string(nil), opts.Values...),
 		"encoding_format": "float",
 	}
+	if opts.Dimensions != nil {
+		bodyMap["dimensions"] = *opts.Dimensions
+	}
 	if dimensions, ok := intProviderOption(providerOptions, "dimensions"); ok {
 		bodyMap["dimensions"] = dimensions
 	}

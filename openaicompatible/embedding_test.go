@@ -92,3 +92,43 @@ func TestEmbeddingTooManyValuesAndProperties(t *testing.T) {
 		t.Fatalf("overridden properties max=%d parallel=%v", m.MaxEmbeddingsPerCall(), m.SupportsParallelCalls())
 	}
 }
+
+func TestEmbeddingDimensionsFieldAndProviderPrecedence(t *testing.T) {
+	cases := []struct {
+		name        string
+		dimensions  *int
+		provOpts    ProviderOptions
+		want        float64
+		wantPresent bool
+	}{
+		{"options Dimensions only", new(768), nil, 768, true},
+		{"provider option only", nil, ProviderOptions{"acme-provider": map[string]any{"dimensions": 256}}, 256, true},
+		{"provider option overrides Dimensions", new(768), ProviderOptions{"acme-provider": map[string]any{"dimensions": 128}}, 128, true},
+		{"both unset omits dimensions", nil, nil, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &recordingFetcher{responses: []*http.Response{response(200, `{"data":[{"embedding":[1,2]}],"usage":{"prompt_tokens":1}}`)}}
+			p := CreateOpenAICompatible(ProviderSettings{BaseURL: "https://example.test/v1", Name: "acme-provider", Fetch: f, Retry: &RetryOptions{MaxRetries: 0}})
+			res, err := p.Embedding("embed-model").DoEmbed(t.Context(), EmbedOptions{
+				Values:          []string{"hello"},
+				Dimensions:      tc.dimensions,
+				ProviderOptions: tc.provOpts,
+			})
+			if err != nil {
+				t.Fatalf("DoEmbed: %v", err)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(res.Request.Body, &body); err != nil {
+				t.Fatalf("decode request body: %v", err)
+			}
+			v, has := body["dimensions"]
+			if has != tc.wantPresent {
+				t.Fatalf("dimensions present = %v, want %v (body=%v)", has, tc.wantPresent, body)
+			}
+			if has && v.(float64) != tc.want {
+				t.Fatalf("dimensions = %v, want %v", v, tc.want)
+			}
+		})
+	}
+}
