@@ -71,25 +71,28 @@ func Memory_20250818() anthropic.Tool {
 	return providerTool("anthropic.memory_20250818", "memory_20250818")
 }
 
-func WebFetch_20250910(maxUses *int, allowedDomains, blockedDomains []string, citations *anthropic.CitationsConfig, maxContentTokens *int) anthropic.Tool {
+func WebFetch_20250910(maxUses *int, allowedDomains, blockedDomains []string, citations *anthropic.CitationsConfig, maxContentTokens *int, allowedCallers ...anthropic.ToolCallCaller) anthropic.Tool {
 	tool := providerTool("anthropic.web_fetch_20250910", "web_fetch_20250910")
 	tool.MaxUses = maxUses
 	tool.AllowedDomains = allowedDomains
 	tool.BlockedDomains = blockedDomains
 	tool.Citations = citations
 	tool.MaxContentTokens = maxContentTokens
+	if len(allowedCallers) > 0 {
+		tool.AllowedCallers = append([]anthropic.ToolCallCaller(nil), allowedCallers...)
+	}
 	return tool
 }
 
-func WebFetch_20260209(maxUses *int, allowedDomains, blockedDomains []string, citations *anthropic.CitationsConfig, maxContentTokens *int) anthropic.Tool {
-	tool := WebFetch_20250910(maxUses, allowedDomains, blockedDomains, citations, maxContentTokens)
+func WebFetch_20260209(maxUses *int, allowedDomains, blockedDomains []string, citations *anthropic.CitationsConfig, maxContentTokens *int, allowedCallers ...anthropic.ToolCallCaller) anthropic.Tool {
+	tool := WebFetch_20250910(maxUses, allowedDomains, blockedDomains, citations, maxContentTokens, allowedCallers...)
 	tool.ID = "anthropic.web_fetch_20260209"
 	tool.Name = "web_fetch_20260209"
 	return tool
 }
 
-func WebFetch_20260318(maxUses *int, allowedDomains, blockedDomains []string, citations *anthropic.CitationsConfig, maxContentTokens *int, useCache *bool, responseInclusion string) anthropic.Tool {
-	tool := WebFetch_20250910(maxUses, allowedDomains, blockedDomains, citations, maxContentTokens)
+func WebFetch_20260318(maxUses *int, allowedDomains, blockedDomains []string, citations *anthropic.CitationsConfig, maxContentTokens *int, useCache *bool, responseInclusion string, allowedCallers ...anthropic.ToolCallCaller) anthropic.Tool {
+	tool := WebFetch_20250910(maxUses, allowedDomains, blockedDomains, citations, maxContentTokens, allowedCallers...)
 	tool.ID = "anthropic.web_fetch_20260318"
 	tool.Name = "web_fetch_20260318"
 	tool.UseCache = useCache
@@ -97,24 +100,27 @@ func WebFetch_20260318(maxUses *int, allowedDomains, blockedDomains []string, ci
 	return tool
 }
 
-func WebSearch_20250305(maxUses *int, allowedDomains, blockedDomains []string, userLocation *anthropic.UserLocation) anthropic.Tool {
+func WebSearch_20250305(maxUses *int, allowedDomains, blockedDomains []string, userLocation *anthropic.UserLocation, allowedCallers ...anthropic.ToolCallCaller) anthropic.Tool {
 	tool := providerTool("anthropic.web_search_20250305", "web_search_20250305")
 	tool.MaxUses = maxUses
 	tool.AllowedDomains = allowedDomains
 	tool.BlockedDomains = blockedDomains
 	tool.UserLocation = userLocation
+	if len(allowedCallers) > 0 {
+		tool.AllowedCallers = append([]anthropic.ToolCallCaller(nil), allowedCallers...)
+	}
 	return tool
 }
 
-func WebSearch_20260209(maxUses *int, allowedDomains, blockedDomains []string, userLocation *anthropic.UserLocation) anthropic.Tool {
-	tool := WebSearch_20250305(maxUses, allowedDomains, blockedDomains, userLocation)
+func WebSearch_20260209(maxUses *int, allowedDomains, blockedDomains []string, userLocation *anthropic.UserLocation, allowedCallers ...anthropic.ToolCallCaller) anthropic.Tool {
+	tool := WebSearch_20250305(maxUses, allowedDomains, blockedDomains, userLocation, allowedCallers...)
 	tool.ID = "anthropic.web_search_20260209"
 	tool.Name = "web_search_20260209"
 	return tool
 }
 
-func WebSearch_20260318(maxUses *int, allowedDomains, blockedDomains []string, userLocation *anthropic.UserLocation, responseInclusion string) anthropic.Tool {
-	tool := WebSearch_20250305(maxUses, allowedDomains, blockedDomains, userLocation)
+func WebSearch_20260318(maxUses *int, allowedDomains, blockedDomains []string, userLocation *anthropic.UserLocation, responseInclusion string, allowedCallers ...anthropic.ToolCallCaller) anthropic.Tool {
+	tool := WebSearch_20250305(maxUses, allowedDomains, blockedDomains, userLocation, allowedCallers...)
 	tool.ID = "anthropic.web_search_20260318"
 	tool.Name = "web_search_20260318"
 	tool.ResponseInclusion = responseInclusion
