@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -46,15 +47,13 @@ func (m *openaiSpeechModel) DoGenerate(ctx context.Context, opts SpeechGenerateO
 		outputFormat = defaultOutputFormat
 	}
 	body["response_format"] = outputFormat
-	if opts.Speed != nil {
-		body["speed"] = *opts.Speed
-	}
+	speed := opts.Speed
 	if opts.Instructions != nil {
-		// instructions is supported only by gpt-4o-mini-tts.
-		if m.modelID != "gpt-4o-mini-tts" {
-			warnings = append(warnings, Warning{Type: "unsupported", Feature: "instructions", Message: "instructions is only supported by gpt-4o-mini-tts"})
-		} else {
+		// Top-level instructions are gated to the gpt-4o-mini-tts family.
+		if strings.HasPrefix(m.modelID, "gpt-4o-mini-tts") {
 			body["instructions"] = *opts.Instructions
+		} else {
+			warnings = append(warnings, Warning{Type: "unsupported", Feature: "instructions", Message: "instructions is only supported by gpt-4o-mini-tts"})
 		}
 	}
 	// language is unsupported by the OpenAI TTS API.
@@ -62,6 +61,22 @@ func (m *openaiSpeechModel) DoGenerate(ctx context.Context, opts SpeechGenerateO
 		if _, ok := v["language"]; ok {
 			warnings = append(warnings, Warning{Type: "unsupported", Feature: "language", Message: "language is not supported by the OpenAI TTS API"})
 		}
+		// Provider options override top-level speed / instructions (e13c32f8).
+		switch s := v["speed"].(type) {
+		case float64:
+			speed = &s
+		case int:
+			f := float64(s)
+			speed = &f
+		}
+		// providerOptions.openai.instructions is forwarded verbatim for any model,
+		// overriding top-level instructions (matching upstream).
+		if ins, ok := v["instructions"].(string); ok {
+			body["instructions"] = ins
+		}
+	}
+	if speed != nil {
+		body["speed"] = *speed
 	}
 	encoded, err := jsonMarshal(body)
 	if err != nil {

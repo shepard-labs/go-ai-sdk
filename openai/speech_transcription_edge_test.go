@@ -260,8 +260,8 @@ func TestTranscriptionDoGenerateInvalidJSON(t *testing.T) {
 	}
 }
 
-// TestTranscriptionDoGenerateWordsFallback verifies that when no segments
-// are present, words are used as segments.
+// TestTranscriptionDoGenerateWordsFallback verifies that word timings are
+// returned separately in Words (not folded into Segments).
 func TestTranscriptionDoGenerateWordsFallback(t *testing.T) {
 	respBody := `{"text":"hi there","words":[{"word":"hi","start":0.0,"end":0.3},{"word":"there","start":0.3,"end":0.6}]}`
 	mf := &multipartJSONFetcher{body: respBody}
@@ -274,10 +274,13 @@ func TestTranscriptionDoGenerateWordsFallback(t *testing.T) {
 		t.Fatalf("DoGenerate: %v", err)
 	}
 	if len(res.Segments) != 2 {
-		t.Errorf("segments: %d", len(res.Segments))
+		t.Errorf("segments should fall back to words when none returned: %d", len(res.Segments))
 	}
-	if res.Segments[0].Text != "hi" {
-		t.Errorf("seg[0] text: %q", res.Segments[0].Text)
+	if len(res.Words) != 2 {
+		t.Fatalf("words: %d", len(res.Words))
+	}
+	if res.Words[0].Text != "hi" {
+		t.Errorf("word[0] text: %q", res.Words[0].Text)
 	}
 }
 

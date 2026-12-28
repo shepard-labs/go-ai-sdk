@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"strconv"
@@ -15,37 +16,109 @@ import (
 // carrying partial transcript deltas become StreamTextDelta parts, and
 // stream close becomes StreamTextEnd + StreamFinish. Malformed events
 // become a StreamError part and terminate the stream.
+//
+// Deviation from upstream: upstream OpenAI streaming transcription for
+// gpt-live-transcribe / gpt-transcribe / gpt-realtime-whisper uses a realtime
+// WebSocket session. Go has no realtime transcription WS transport, so all
+// models stream over multipart SSE with stream=true; session-only hints that
+// the REST endpoint does not accept are warned and omitted.
 func (m *openaiTranscriptionModel) DoStream(ctx context.Context, opts TranscriptionOptions) (*StreamResult, error) {
 	if m.provider.err != nil {
 		return nil, m.provider.err
 	}
+	if isModelOrSnapshot(m.modelID, "gpt-4o-transcribe-diarize") {
+		return nil, UnsupportedFunctionalityError{Functionality: "streaming transcription with " + m.modelID}
+	}
+	po := opts.ProviderOptions["openai"]
 	warnings := []Warning{}
+
+	warnUnsupported := func(optName string, fromPO bool) {
+		feature := optName
+		if fromPO {
+			feature = "providerOptions.openai." + optName
+		}
+		warnings = append(warnings, Warning{
+			Type:    "unsupported",
+			Feature: feature,
+			Message: fmt.Sprintf("OpenAI streaming transcription with %s does not support %s.", m.modelID, optName),
+		})
+	}
+
+	responseFormat := transcriptionEffectiveResponseFormat(m.modelID, po)
+	language, hasLanguage := transcriptionOptionString(po, "language", opts.Language)
+	prompt, hasPrompt := transcriptionOptionString(po, "prompt", opts.Prompt)
+	keywords, keywordsSet := transcriptionOptionSlice(po, "keywords", opts.Keywords)
+
+	// REST-only options are warned and omitted on streaming, mirroring upstream
+	// streaming capability restrictions.
+	if _, ok := transcriptionOptionSlice(po, "include", opts.Include); ok {
+		warnUnsupported("include", po["include"] != nil)
+	}
+	if _, ok := transcriptionOptionSlice(po, "languages", opts.Languages); ok {
+		warnUnsupported("languages", po["languages"] != nil)
+	}
+	if _, ok := transcriptionOptionFloat(po, "temperature", opts.Temperature); ok {
+		warnUnsupported("temperature", po["temperature"] != nil)
+	}
+	if po["timestampGranularities"] != nil || opts.TimestampGranularities != nil {
+		warnUnsupported("timestampGranularities", po["timestampGranularities"] != nil)
+	}
+
+	sendPrompt := hasPrompt && transcriptionStreamingPrompt(m.modelID)
+	if hasPrompt && !sendPrompt {
+		warnUnsupported("prompt", po["prompt"] != nil)
+	}
+	sendKeywords := keywordsSet && transcriptionStreamingKeywords(m.modelID)
+	if keywordsSet && !sendKeywords {
+		warnUnsupported("keywords", po["keywords"] != nil)
+	}
+	if sm, ok := po["streaming"].(map[string]any); ok && sm["delay"] != nil && !isModelOrSnapshot(m.modelID, "gpt-live-transcribe") {
+		warnings = append(warnings, Warning{
+			Type:    "unsupported",
+			Feature: "providerOptions.openai.streaming.delay",
+			Message: fmt.Sprintf("OpenAI streaming transcription with %s does not support delay.", m.modelID),
+		})
+	}
+
+	usesLangList := usesLanguagesList(m.modelID)
+	chunkingStrategy := transcriptionChunkingStrategy(m.modelID, opts, po)
+	// SSE streaming does not support verbose_json / diarized_json payloads.
+	sendResponseFormat := responseFormat != "" && responseFormat != "verbose_json" && responseFormat != "diarized_json"
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	build := func(w *multipart.Writer) error {
 		if err := w.WriteField("model", m.modelID); err != nil {
 			return err
 		}
-		if err := w.WriteField("response_format", responseFormatForModel(m.modelID)); err != nil {
-			return err
-		}
-		if opts.Language != nil {
-			if err := w.WriteField("language", *opts.Language); err != nil {
+		if sendResponseFormat {
+			if err := w.WriteField("response_format", responseFormat); err != nil {
 				return err
 			}
 		}
-		if opts.Prompt != nil {
-			if err := w.WriteField("prompt", *opts.Prompt); err != nil {
+		if hasLanguage {
+			// languages-list models take languages[] in place of language.
+			if usesLangList {
+				if err := w.WriteField("languages[]", language); err != nil {
+					return err
+				}
+			} else if err := w.WriteField("language", language); err != nil {
 				return err
 			}
 		}
-		if opts.Temperature != nil {
-			if err := w.WriteField("temperature", jsonFloat(*opts.Temperature)); err != nil {
+		if sendPrompt {
+			if err := w.WriteField("prompt", prompt); err != nil {
 				return err
 			}
 		}
-		if opts.ChunkingStrategy != nil {
-			if err := w.WriteField("chunking_strategy", *opts.ChunkingStrategy); err != nil {
+		if sendKeywords {
+			for _, kw := range keywords {
+				if err := w.WriteField("keywords[]", kw); err != nil {
+					return err
+				}
+			}
+		}
+		if chunkingStrategy != "" {
+			if err := w.WriteField("chunking_strategy", chunkingStrategy); err != nil {
 				return err
 			}
 		}
@@ -92,6 +165,13 @@ type transcriptionStreamEvent struct {
 	Type  string `json:"type"`
 	Delta string `json:"delta"`
 	Text  string `json:"text"`
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+		Param   any    `json:"param"`
+	} `json:"error"`
+	Message string `json:"message"`
 }
 
 // runTranscriptionStream multiplexes partial transcript deltas into stream
@@ -107,11 +187,9 @@ func (m *openaiTranscriptionModel) runTranscriptionStream(ctx context.Context, r
 	started := false
 	failed := false
 	var text strings.Builder
-	processSSEStream(resp.Body, func(raw []byte) bool {
-		select {
-		case <-ctx.Done():
+	scanErr := processSSEStream(resp.Body, func(raw []byte) bool {
+		if ctx.Err() != nil {
 			return false
-		default:
 		}
 		var evt transcriptionStreamEvent
 		if err := json.Unmarshal(raw, &evt); err != nil {
@@ -120,6 +198,33 @@ func (m *openaiTranscriptionModel) runTranscriptionStream(ctx context.Context, r
 			return false
 		}
 		switch evt.Type {
+		case "error":
+			msg := "OpenAI transcription stream error"
+			var (
+				errType string
+				code    any
+				param   any
+			)
+			if evt.Error != nil {
+				if evt.Error.Message != "" {
+					msg = evt.Error.Message
+				}
+				errType = evt.Error.Type
+				code = evt.Error.Code
+				param = evt.Error.Param
+			} else if evt.Message != "" {
+				msg = evt.Message
+			}
+			status, _ := openAIErrorTypeStatusCode(errType)
+			parts <- StreamError{Err: &APICallError{
+				Message: msg,
+				Type:    errType,
+				Code:    code,
+				Param:   param,
+				Status:  status,
+			}}
+			failed = true
+			return false
 		case "transcript.text.delta":
 			if !started {
 				parts <- StreamTextStart{ID: partID}
@@ -146,6 +251,13 @@ func (m *openaiTranscriptionModel) runTranscriptionStream(ctx context.Context, r
 					text.WriteString(rest)
 				}
 			}
+		case "transcript.text.segment", "transcript.text.start",
+			"session.created", "session.updated", "session.started",
+			"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped", "input_audio_buffer.committed",
+			"conversation.item.input_audio_transcription.segment",
+			"response.created", "response.done":
+			// Non-fatal lifecycle events carry no transcript text; ignore them.
+			return true
 		default:
 			parts <- StreamError{Err: InvalidResponseDataError{Message: "Unknown event type " + strconv.Quote(evt.Type), Data: string(raw)}}
 			failed = true
@@ -155,6 +267,14 @@ func (m *openaiTranscriptionModel) runTranscriptionStream(ctx context.Context, r
 	})
 	// An error part is terminal: no end or finish parts follow it.
 	if failed {
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		parts <- StreamError{Err: err}
+		return
+	}
+	if scanErr != nil {
+		parts <- StreamError{Err: scanErr}
 		return
 	}
 	if started {

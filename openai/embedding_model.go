@@ -111,6 +111,9 @@ func (m *openaiEmbeddingModel) buildEmbedRequest(opts EmbedOptions) map[string]a
 		"input":           opts.Values,
 		"encoding_format": "float",
 	}
+	if opts.Dimensions != nil {
+		body["dimensions"] = *opts.Dimensions
+	}
 	if v, ok := opts.ProviderOptions["openai"]; ok {
 		if dims, ok := v["dimensions"].(float64); ok {
 			body["dimensions"] = int(dims)

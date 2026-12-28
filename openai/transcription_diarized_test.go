@@ -72,7 +72,7 @@ func TestTranscriptionDoGenerateDiarizedJSON(t *testing.T) {
 }
 
 // TestTranscriptionDoGenerateWordSpeakers verifies per-word `speaker`
-// labels are parsed into segments when falling back to words.
+// labels are parsed into Words (separate from Segments).
 func TestTranscriptionDoGenerateWordSpeakers(t *testing.T) {
 	respBody := `{"text":"hi there","words":[{"word":"hi","start":0.0,"end":0.3,"speaker":"SPEAKER_00"},{"word":"there","start":0.3,"end":0.6}]}`
 	mf := &multipartJSONFetcher{body: respBody}
@@ -85,12 +85,15 @@ func TestTranscriptionDoGenerateWordSpeakers(t *testing.T) {
 		t.Fatalf("DoGenerate: %v", err)
 	}
 	if len(res.Segments) != 2 {
-		t.Fatalf("segments: %d", len(res.Segments))
+		t.Errorf("segments should fall back to words when none returned: %d", len(res.Segments))
 	}
-	if res.Segments[0].Speaker == nil || *res.Segments[0].Speaker != "SPEAKER_00" {
-		t.Errorf("seg[0] speaker: %v", res.Segments[0].Speaker)
+	if len(res.Words) != 2 {
+		t.Fatalf("words: %d", len(res.Words))
 	}
-	if res.Segments[1].Speaker != nil {
-		t.Errorf("seg[1] speaker should be nil: %v", *res.Segments[1].Speaker)
+	if res.Words[0].Speaker == nil || *res.Words[0].Speaker != "SPEAKER_00" {
+		t.Errorf("word[0] speaker: %v", res.Words[0].Speaker)
+	}
+	if res.Words[1].Speaker != nil {
+		t.Errorf("word[1] speaker should be nil: %v", *res.Words[1].Speaker)
 	}
 }

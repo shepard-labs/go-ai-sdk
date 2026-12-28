@@ -250,20 +250,23 @@ func TestSpeechFallsBackOnInvalidVoice(t *testing.T) {
 	}
 }
 
-// Verifies that the transcription model injects verbose_json for whisper-1
-// and json for gpt-4o-transcribe.
+// Verifies default transcription response formats (upstream 9026c7de: only
+// whisper-1 and diarize get defaults; others omit response_format).
 func TestResponseFormatForModel(t *testing.T) {
 	if got := responseFormatForModel("whisper-1"); got != "verbose_json" {
 		t.Errorf("whisper-1: got %q", got)
 	}
-	if got := responseFormatForModel("gpt-4o-transcribe"); got != "json" {
-		t.Errorf("gpt-4o-transcribe: got %q", got)
+	if got := responseFormatForModel("gpt-4o-transcribe-diarize"); got != "diarized_json" {
+		t.Errorf("gpt-4o-transcribe-diarize: got %q", got)
 	}
-	if got := responseFormatForModel("gpt-4o-mini-transcribe"); got != "json" {
-		t.Errorf("gpt-4o-mini-transcribe: got %q", got)
+	if got := responseFormatForModel("gpt-4o-transcribe"); got != "" {
+		t.Errorf("gpt-4o-transcribe: got %q, want empty (omit)", got)
 	}
-	if got := responseFormatForModel("other"); got != "verbose_json" {
-		t.Errorf("other: got %q", got)
+	if got := responseFormatForModel("gpt-4o-mini-transcribe"); got != "" {
+		t.Errorf("gpt-4o-mini-transcribe: got %q, want empty (omit)", got)
+	}
+	if got := responseFormatForModel("other"); got != "" {
+		t.Errorf("other: got %q, want empty (omit)", got)
 	}
 }
 
