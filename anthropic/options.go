@@ -14,14 +14,28 @@ type ModelOptions struct {
 	TaskBudget             *int
 	Speed                  string
 	InferenceGeo           string
-	AnthropicBeta          []string
-	ContextManagement      *ContextManagement
-	RequestTools           []Tool
+	ServiceTier            string
+	// IncludePings emits typed StreamPing parts for Anthropic ping events
+	// during streaming. Disabled by default; pings are ignored when false.
+	IncludePings      bool
+	AnthropicBeta     []string
+	ContextManagement *ContextManagement
+	RequestTools      []Tool
+	// MidConversationSystemMessages keeps a system message that follows user
+	// or assistant messages in the messages array, even when no system message
+	// comes before it. By default the first system message becomes the
+	// top-level system prompt wherever it appears. Enable this only for models
+	// that support mid-conversation system messages.
+	MidConversationSystemMessages bool
 	// effectiveThinking is the post-fallback wire thinking object computed by
 	// buildRequestWithOptions. When set, betaHeadersForOptions derives the
 	// thinking betas from it instead of the raw Thinking config so headers
 	// match what is actually sent.
 	effectiveThinking *apiThinking
+	// promptBetas holds the beta headers implied by inline system messages and
+	// tool changes in the outgoing prompt. Computed by buildRequestWithOptions
+	// and read by betaHeadersForOptions so headers match what is actually sent.
+	promptBetas []string
 }
 
 type ToolOptions struct {

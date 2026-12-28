@@ -48,6 +48,20 @@ type ThinkingTokenLimitError struct {
 	MaxOutputTokens int
 }
 
+// InvalidResponseDataError reports response data that failed local validation
+// (mirrors InvalidResponseDataError in @ai-sdk/provider).
+type InvalidResponseDataError struct {
+	Message string
+	Data    any
+}
+
+func (e *InvalidResponseDataError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
 type InvalidBaseURLError struct {
 	URL   string
 	Cause error

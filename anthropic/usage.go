@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 )
 
 type UsageConversionError struct {
@@ -27,10 +28,21 @@ type apiResponseUsage struct {
 }
 
 func UsageFromResponseUsage(usage ResponseUsage) Usage {
+	var iterations []UsageIteration
+	if usage.Iterations != nil {
+		iterations = make([]UsageIteration, len(usage.Iterations))
+		copy(iterations, usage.Iterations)
+		for i := range iterations {
+			if iterations[i].CacheCreation != nil {
+				cacheCreation := *iterations[i].CacheCreation
+				iterations[i].CacheCreation = &cacheCreation
+			}
+		}
+	}
 	result := Usage{
 		InputTokens:  TokenUsage{Total: usage.InputTokens, CacheWrite: usage.CacheCreationInputTokens, CacheRead: usage.CacheReadInputTokens},
 		OutputTokens: TokenUsage{Total: usage.OutputTokens, Text: usage.OutputTokens},
-		TotalTokens:  usage.InputTokens + usage.OutputTokens, Iterations: usage.Iterations, Raw: append([]byte(nil), usage.Raw...),
+		TotalTokens:  usage.InputTokens + usage.OutputTokens, Iterations: iterations, Raw: append([]byte(nil), usage.Raw...),
 	}
 	if usage.OutputTokensDetails != nil && usage.OutputTokensDetails.ThinkingTokens != nil {
 		reasoning := int(*usage.OutputTokensDetails.ThinkingTokens)
@@ -116,13 +128,60 @@ func usageFromAPIUsage(usage apiResponseUsage) (Usage, error) {
 		if err != nil {
 			return Usage{}, err
 		}
-		iterations[i] = UsageIteration{InputTokens: input, OutputTokens: output}
+		cacheCreationInput, err := checkedUint64ToInt("iterations.cache_creation_input_tokens", iteration.CacheCreationInputTokens)
+		if err != nil {
+			return Usage{}, err
+		}
+		cacheReadInput, err := checkedUint64ToInt("iterations.cache_read_input_tokens", iteration.CacheReadInputTokens)
+		if err != nil {
+			return Usage{}, err
+		}
+		convertedIteration := UsageIteration{
+			Type: iteration.Type, Model: iteration.Model,
+			InputTokens: input, OutputTokens: output,
+			CacheCreationInputTokens: cacheCreationInput, CacheReadInputTokens: cacheReadInput,
+			CacheCreation: parseIterationCacheCreation(iteration.CacheCreation),
+		}
+		iterations[i] = convertedIteration
 	}
 	return Usage{
 		InputTokens:  TokenUsage{Total: converted["input_tokens.total"], CacheWrite: converted["cache_creation_input_tokens"], CacheRead: converted["cache_read_input_tokens"]},
 		OutputTokens: TokenUsage{Total: converted["output_tokens"], Text: text, Reasoning: converted["output_tokens.reasoning"]},
 		TotalTokens:  converted["total_tokens"], Iterations: iterations, Raw: append([]byte(nil), usage.Raw...),
 	}, nil
+}
+
+// parseIterationCacheCreation mirrors upstream mapCacheCreation: malformed or
+// non-object values and invalid token counts are ignored rather than failing.
+func parseIterationCacheCreation(raw json.RawMessage) *CacheCreationUsage {
+	if len(raw) == 0 {
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return nil
+	}
+	tokens5m, ok := parseIterationCacheTokenCount(obj["ephemeral_5m_input_tokens"])
+	if !ok {
+		return nil
+	}
+	tokens1h, ok := parseIterationCacheTokenCount(obj["ephemeral_1h_input_tokens"])
+	if !ok || (tokens5m == 0 && tokens1h == 0) {
+		return nil
+	}
+	return &CacheCreationUsage{Ephemeral5mInputTokens: tokens5m, Ephemeral1hInputTokens: tokens1h}
+}
+
+func parseIterationCacheTokenCount(raw json.RawMessage) (uint64, bool) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return 0, true
+	}
+	var value uint64
+	// JSON numbers above 2^53-1 are not safe integers upstream.
+	if err := json.Unmarshal(raw, &value); err != nil || value > 1<<53-1 {
+		return 0, false
+	}
+	return value, true
 }
 
 func checkedUint64ToInt(field string, value uint64) (int, error) {

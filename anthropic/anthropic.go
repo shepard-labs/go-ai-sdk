@@ -1,12 +1,14 @@
 package anthropic
 
 import (
+	"context"
 	"errors"
 	"math/rand"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -17,11 +19,21 @@ const defaultMaxErrorBodyBytes int64 = 1 << 20
 
 var ErrMultipleAuthMethods = errors.New("anthropic: APIKey and AuthToken cannot both be set")
 
+// ErrMultipleAuthTokens is reported when both AuthToken and AuthTokenProvider
+// are configured. Set only one static or provider-based token source.
+var ErrMultipleAuthTokens = errors.New("anthropic: AuthToken and AuthTokenProvider cannot both be set")
+
 type Fetcher interface {
 	Do(req *http.Request) (*http.Response, error)
 }
 
 type IDGenerator func() string
+
+// AuthTokenProvider resolves a bearer token for an outgoing request. A function
+// value covers both synchronous providers (returning a cached or static token)
+// and asynchronous ones (performing a token exchange or refresh over the network
+// while honoring ctx). It receives the in-flight request's context.
+type AuthTokenProvider func(ctx context.Context) (string, error)
 
 type RetryOptions struct {
 	MaxRetries int
@@ -31,9 +43,13 @@ type RetryOptions struct {
 }
 
 type ProviderSettings struct {
-	BaseURL               string
-	APIKey                string
-	AuthToken             string
+	BaseURL   string
+	APIKey    string
+	AuthToken string
+	// AuthTokenProvider supplies a bearer token for each request, enabling
+	// refreshable credentials. It cannot be combined with AuthToken or APIKey;
+	// when set, environment credential fallback is skipped just like AuthToken.
+	AuthTokenProvider     AuthTokenProvider
 	Headers               http.Header
 	Fetch                 Fetcher
 	GenerateID            IDGenerator
@@ -50,6 +66,7 @@ type anthropicProvider struct {
 	baseURL               string
 	headers               http.Header
 	fetch                 Fetcher
+	authTokenProvider     AuthTokenProvider
 	generateID            IDGenerator
 	name                  string
 	logger                Logger
@@ -65,6 +82,7 @@ func CreateAnthropic(opts ProviderSettings) Provider {
 		baseURL:               baseURL,
 		headers:               make(http.Header),
 		fetch:                 opts.Fetch,
+		authTokenProvider:     opts.AuthTokenProvider,
 		generateID:            opts.GenerateID,
 		name:                  valueOrDefault(opts.Name, "anthropic"),
 		logger:                opts.Logger,
@@ -93,12 +111,18 @@ func CreateAnthropic(opts ProviderSettings) Provider {
 
 	apiKey := opts.APIKey
 	authToken := opts.AuthToken
-	if apiKey == "" && authToken == "" {
+	hasTokenProvider := opts.AuthTokenProvider != nil
+	if apiKey == "" && authToken == "" && !hasTokenProvider {
 		apiKey = os.Getenv("ANTHROPIC_API_KEY")
 		authToken = os.Getenv("ANTHROPIC_AUTH_TOKEN")
 	}
-	if apiKey != "" && authToken != "" && p.err == nil {
-		p.err = ErrMultipleAuthMethods
+	if p.err == nil {
+		switch {
+		case apiKey != "" && (authToken != "" || hasTokenProvider):
+			p.err = ErrMultipleAuthMethods
+		case authToken != "" && hasTokenProvider:
+			p.err = ErrMultipleAuthTokens
+		}
 	}
 	if apiKey != "" {
 		p.headers.Set("x-api-key", apiKey)
@@ -218,16 +242,13 @@ func (p *anthropicProvider) Model(modelID string, opts ...ModelOptions) Language
 }
 
 func (p *anthropicProvider) LanguageModel(modelID string, opts ...ModelOptions) LanguageModel {
-	mo := ModelOptions{StructuredOutputMode: StructuredOutputModeAuto, Effort: "high"}
+	mo := ModelOptions{StructuredOutputMode: StructuredOutputModeAuto}
 	toolStreaming := true
 	mo.ToolStreaming = &toolStreaming
 	if len(opts) > 0 {
 		mo = opts[0]
 		if mo.StructuredOutputMode == "" {
 			mo.StructuredOutputMode = StructuredOutputModeAuto
-		}
-		if mo.Effort == "" {
-			mo.Effort = "high"
 		}
 		if mo.ToolStreaming == nil {
 			mo.ToolStreaming = &toolStreaming
@@ -262,30 +283,85 @@ func maxPositiveOrDefault(value, fallback int64) int64 {
 	return fallback
 }
 
-func (p *anthropicProvider) headersForOptions(opts ModelOptions) http.Header {
+func (p *anthropicProvider) headersForOptions(opts ModelOptions) (http.Header, error) {
+	betas, err := betaHeadersForOptions(opts, p.headers.Values("anthropic-beta"))
+	if err != nil {
+		return nil, err
+	}
 	headers := make(http.Header)
 	for k, values := range p.headers {
 		for _, v := range values {
 			headers.Add(k, v)
 		}
 	}
-	for _, beta := range betaHeadersForOptions(opts) {
+	for _, beta := range betas {
 		headers.Add("anthropic-beta", beta)
 	}
-	return headers
+	return headers, nil
 }
 
-func betaHeadersForOptions(opts ModelOptions) []string {
+// NOTE: upstream @ai-sdk/anthropic@4.0.129 defaults to mcp-client-2025-04-04 when
+// no explicit MCP connector beta is given, but this package has already moved to
+// mcp-client-2025-11-20 (with mcp_toolset toolsets) by default, so keep it.
+const defaultMCPBeta = "mcp-client-2025-11-20"
+const mcpToolsetsMinBeta = "mcp-client-2025-11-20"
+const mcpConnectorConflictMessage = "Select only one MCP connector beta across headers and anthropicBeta."
+
+func splitBetaValues(values []string) []string {
+	var out []string
+	for _, value := range values {
+		for _, beta := range strings.Split(value, ",") {
+			beta = strings.TrimSpace(beta)
+			if beta != "" {
+				out = append(out, beta)
+			}
+		}
+	}
+	return out
+}
+
+// explicitMCPBeta returns the lowercased single distinct mcp-client-* beta
+// explicitly supplied across header values and AnthropicBeta, or "" when none
+// was given.
+func explicitMCPBeta(headerBetas, anthropicBeta []string) (string, error) {
 	seen := map[string]struct{}{}
+	selected := ""
+	for _, beta := range splitBetaValues(append(append([]string(nil), headerBetas...), anthropicBeta...)) {
+		beta = strings.ToLower(beta)
+		if !strings.HasPrefix(beta, "mcp-client-") {
+			continue
+		}
+		if _, ok := seen[beta]; ok {
+			continue
+		}
+		seen[beta] = struct{}{}
+		selected = beta
+	}
+	if len(seen) > 1 {
+		return "", &InvalidArgumentError{Argument: "anthropic-beta", Message: mcpConnectorConflictMessage}
+	}
+	return selected, nil
+}
+
+func betaHeadersForOptions(opts ModelOptions, headerBetas []string) ([]string, error) {
+	explicitMCP, err := explicitMCPBeta(headerBetas, opts.AnthropicBeta)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]struct{}{}
+	for _, beta := range splitBetaValues(headerBetas) {
+		seen[strings.ToLower(beta)] = struct{}{}
+	}
 	var betas []string
 	add := func(beta string) {
 		if beta == "" {
 			return
 		}
-		if _, ok := seen[beta]; ok {
+		key := strings.ToLower(beta)
+		if _, ok := seen[key]; ok {
 			return
 		}
-		seen[beta] = struct{}{}
+		seen[key] = struct{}{}
 		betas = append(betas, beta)
 	}
 	if opts.StructuredOutputMode != "" && opts.StructuredOutputMode != StructuredOutputModeAuto {
@@ -295,8 +371,8 @@ func betaHeadersForOptions(opts ModelOptions) []string {
 		add("skills-2025-10-02")
 		add("files-api-2025-04-14")
 	}
-	if len(opts.MCPServers) > 0 {
-		add("mcp-client-2025-11-20")
+	if len(opts.MCPServers) > 0 && explicitMCP == "" {
+		add(defaultMCPBeta)
 	}
 	if opts.ContextManagement != nil && len(opts.ContextManagement.Edits) > 0 {
 		add("context-management-2025-06-27")
@@ -353,8 +429,11 @@ func betaHeadersForOptions(opts ModelOptions) []string {
 			add("advanced-tool-use-2025-11-20")
 		}
 	}
-	for _, beta := range opts.AnthropicBeta {
+	for _, beta := range opts.promptBetas {
 		add(beta)
 	}
-	return betas
+	for _, beta := range splitBetaValues(opts.AnthropicBeta) {
+		add(beta)
+	}
+	return betas, nil
 }

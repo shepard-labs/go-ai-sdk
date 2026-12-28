@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -362,9 +364,154 @@ func TestBuildRequestWithStructuredOutputUsesOutputConfigJSONSchema(t *testing.T
 	}
 }
 
+func TestOutputConfigEffortWireSerialization(t *testing.T) {
+	schema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"title": map[string]any{"type": "string"}},
+	}
+	budget := 4096
+
+	marshalOutputConfig := func(t *testing.T, req apiMessagesRequest) (map[string]json.RawMessage, bool) {
+		t.Helper()
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(body, &wire); err != nil {
+			t.Fatalf("unmarshal request: %v", err)
+		}
+		raw, ok := wire["output_config"]
+		if !ok {
+			return nil, false
+		}
+		var outputConfig map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &outputConfig); err != nil {
+			t.Fatalf("unmarshal output_config: %v", err)
+		}
+		return outputConfig, true
+	}
+
+	assertEffort := func(t *testing.T, outputConfig map[string]json.RawMessage, want string) {
+		t.Helper()
+		raw, ok := outputConfig["effort"]
+		if want == "" {
+			if ok {
+				t.Fatalf("output_config has effort key = %s, want omitted", raw)
+			}
+			return
+		}
+		if !ok {
+			t.Fatalf("output_config missing effort key, want %q", want)
+		}
+		var got string
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("unmarshal effort: %v", err)
+		}
+		if got != want {
+			t.Fatalf("output_config.effort = %q, want %q", got, want)
+		}
+	}
+
+	plainOpts := GenerateOptions{
+		MaxTokens: 1024,
+		Messages:  []Message{UserMessage{Content: []UserContent{TextContent{Text: "hi"}}}},
+	}
+
+	t.Run("plain request with default ModelOptions omits output_config", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5").(*anthropicLanguageModel)
+		req, _ := model.buildRequest(plainOpts, false)
+		if _, ok := marshalOutputConfig(t, req); ok {
+			t.Fatalf("plain request marshalled output_config, want omitted")
+		}
+	})
+
+	t.Run("plain request with explicit empty ModelOptions omits output_config", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5", ModelOptions{}).(*anthropicLanguageModel)
+		req, _ := model.buildRequest(plainOpts, false)
+		if _, ok := marshalOutputConfig(t, req); ok {
+			t.Fatalf("plain request marshalled output_config, want omitted")
+		}
+	})
+
+	for _, effort := range []string{"medium", "high"} {
+		t.Run("explicit effort "+effort+" is emitted", func(t *testing.T) {
+			model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5", ModelOptions{Effort: effort}).(*anthropicLanguageModel)
+			req, _ := model.buildRequest(plainOpts, false)
+			outputConfig, ok := marshalOutputConfig(t, req)
+			if !ok {
+				t.Fatalf("expected output_config for explicit effort %q", effort)
+			}
+			assertEffort(t, outputConfig, effort)
+		})
+	}
+
+	t.Run("reasoning xhigh derives effort on wire", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-5-5").(*anthropicLanguageModel)
+		req, _ := model.buildRequest(GenerateOptions{Reasoning: &ReasoningOptions{Effort: ReasoningXHigh}}, false)
+		outputConfig, ok := marshalOutputConfig(t, req)
+		if !ok {
+			t.Fatal("expected output_config for Reasoning xhigh on xhigh-capable model")
+		}
+		assertEffort(t, outputConfig, "xhigh")
+	})
+
+	t.Run("task budget without effort omits effort key", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5", ModelOptions{TaskBudget: &budget}).(*anthropicLanguageModel)
+		req, _ := model.buildRequest(plainOpts, false)
+		outputConfig, ok := marshalOutputConfig(t, req)
+		if !ok {
+			t.Fatal("expected output_config for TaskBudget")
+		}
+		assertEffort(t, outputConfig, "")
+		rawBudget, ok := outputConfig["task_budget"]
+		if !ok {
+			t.Fatal("output_config missing task_budget key")
+		}
+		var taskBudget TokenTaskBudget
+		if err := json.Unmarshal(rawBudget, &taskBudget); err != nil {
+			t.Fatalf("unmarshal task_budget: %v", err)
+		}
+		if taskBudget.Type != "tokens" || taskBudget.Total != budget {
+			t.Fatalf("task_budget = %#v, want type tokens total %d", taskBudget, budget)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		effort string
+	}{
+		{name: "structured output without effort omits effort key"},
+		{name: "structured output with explicit effort emits effort", effort: "low"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6", ModelOptions{Effort: tc.effort}).(*anthropicLanguageModel)
+			req, _ := model.buildRequest(GenerateOptions{
+				StructuredOutput: &StructuredOutput{Name: "summary", Schema: schema},
+			}, false)
+			outputConfig, ok := marshalOutputConfig(t, req)
+			if !ok {
+				t.Fatal("expected output_config for structured output")
+			}
+			assertEffort(t, outputConfig, tc.effort)
+			rawFormat, ok := outputConfig["format"]
+			if !ok {
+				t.Fatal("output_config missing format key")
+			}
+			var format ResponseFormat
+			if err := json.Unmarshal(rawFormat, &format); err != nil {
+				t.Fatalf("unmarshal format: %v", err)
+			}
+			if format.Type != "json_schema" {
+				t.Fatalf("format.Type = %q, want json_schema", format.Type)
+			}
+		})
+	}
+}
+
 func TestBetaHeadersProviderTools(t *testing.T) {
 	p := CreateAnthropic(ProviderSettings{}).(*anthropicProvider)
-	headers := p.headersForOptions(ModelOptions{RequestTools: []Tool{{ID: "anthropic.code_execution_20250522"}, {ID: "anthropic.web_fetch_20260209"}}})
+	headers := mustHeadersForOptions(t, p, ModelOptions{RequestTools: []Tool{{ID: "anthropic.code_execution_20250522"}, {ID: "anthropic.web_fetch_20260209"}}})
 	values := headers.Values("anthropic-beta")
 	if len(values) != 2 || values[0] != "code-execution-2025-05-22" || values[1] != "code-execution-web-tools-2026-02-09" {
 		t.Fatalf("headers = %#v", values)
@@ -914,15 +1061,16 @@ func TestStructuredOutputJsonToolMode(t *testing.T) {
 }
 
 func TestStructuredOutputAutoMode(t *testing.T) {
+	closedSchema := map[string]any{"type": "object", "additionalProperties": false}
 	supported := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5", ModelOptions{StructuredOutputMode: StructuredOutputModeAuto}).(*anthropicLanguageModel)
-	req, _ := supported.buildRequest(GenerateOptions{StructuredOutput: &StructuredOutput{Schema: map[string]any{"type": "object"}}}, false)
-	if req.OutputConfig == nil || len(req.Tools) != 0 {
+	req, _ := supported.buildRequest(GenerateOptions{StructuredOutput: &StructuredOutput{Schema: closedSchema}}, false)
+	if req.OutputConfig == nil || req.OutputConfig.Format == nil || len(req.Tools) != 0 {
 		t.Fatalf("supported request = %#v", req)
 	}
 
 	unsupported := CreateAnthropic(ProviderSettings{}).Model("claude-3-haiku-20240307", ModelOptions{StructuredOutputMode: StructuredOutputModeAuto}).(*anthropicLanguageModel)
-	req, _ = unsupported.buildRequest(GenerateOptions{StructuredOutput: &StructuredOutput{Schema: map[string]any{"type": "object"}}}, false)
-	if req.OutputConfig == nil || req.OutputConfig.Format != nil || len(req.Tools) != 1 || req.Tools[0].Name != "json" {
+	req, _ = unsupported.buildRequest(GenerateOptions{StructuredOutput: &StructuredOutput{Schema: closedSchema}}, false)
+	if req.OutputConfig != nil || len(req.Tools) != 1 || req.Tools[0].Name != "json" {
 		t.Fatalf("unsupported request = %#v", req)
 	}
 }
@@ -983,7 +1131,7 @@ func TestMCPServerContainerAndContextRequest(t *testing.T) {
 		}},
 	}).(*anthropicLanguageModel)
 	req, _ := model.buildRequest(GenerateOptions{}, false)
-	if req.MCPServers[0].ToolConfiguration.AllowedTools[0] != "tool" || req.Container.Skills[0].SkillID != "s" || len(req.ContextManagement.Edits) != 3 {
+	if req.MCPServers[0].ToolConfiguration != nil || req.Container.Skills[0].SkillID != "s" || len(req.ContextManagement.Edits) != 3 {
 		t.Fatalf("request = %#v", req)
 	}
 	if len(req.Tools) != 1 || req.Tools[0].Type != "mcp_toolset" || req.Tools[0].MCPServerName != "server" || req.Tools[0].DefaultConfig == nil || req.Tools[0].DefaultConfig.Enabled == nil || *req.Tools[0].DefaultConfig.Enabled || req.Tools[0].Configs["tool"].Enabled == nil || !*req.Tools[0].Configs["tool"].Enabled {
@@ -1716,7 +1864,7 @@ func TestResponseReplayBuildsExactMultiTurnRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"model":"claude-3-haiku-20240307","messages":[{"role":"user","content":[{"text":"Research this","type":"text"}]},{"role":"assistant","content":[{"citations":[{"type":"web_search_result_location","cited_text":"quoted","url":"https://example.com","title":"Example","encrypted_index":"index"}],"future_text":{"kept":true},"text":"I will look that up.","type":"text"},{"caller":{"future":"caller","tool_id":"code","type":"code_execution_20250825"},"dynamic":true,"future_server":1,"id":"search","input":{"query":"Anthropic"},"name":"web_search","type":"server_tool_use"},{"caller":{"type":"direct"},"content":[{"encrypted_content":"cipher","future_result":true,"page_age":"today","title":"Example","type":"web_search_result","url":"https://example.com"}],"tool_use_id":"search","type":"web_search_tool_result"},{"dynamic":true,"future_mcp":"kept","id":"mcp","input":{"term":"sdk"},"name":"lookup","server_name":"catalog","type":"mcp_tool_use"},{"content":[{"text":"found","type":"text"}],"dynamic":true,"future_mcp_result":2,"tool_use_id":"mcp","type":"mcp_tool_result"},{"id":"client","input":{},"name":"local_weather","type":"tool_use"}]}],"max_tokens":64,"tools":[{"name":"web_search","type":"web_search_20250305","max_uses":2},{"type":"mcp_toolset","mcp_server_name":"catalog","default_config":{"enabled":false},"configs":{"lookup":{"enabled":true}}}],"mcp_servers":[{"name":"catalog","url":"https://mcp.example"}],"output_config":{"effort":"high"}}`
+	want := `{"model":"claude-3-haiku-20240307","messages":[{"role":"user","content":[{"text":"Research this","type":"text"}]},{"role":"assistant","content":[{"citations":[{"type":"web_search_result_location","cited_text":"quoted","url":"https://example.com","title":"Example","encrypted_index":"index"}],"future_text":{"kept":true},"text":"I will look that up.","type":"text"},{"caller":{"future":"caller","tool_id":"code","type":"code_execution_20250825"},"dynamic":true,"future_server":1,"id":"search","input":{"query":"Anthropic"},"name":"web_search","type":"server_tool_use"},{"caller":{"type":"direct"},"content":[{"encrypted_content":"cipher","future_result":true,"page_age":"today","title":"Example","type":"web_search_result","url":"https://example.com"}],"tool_use_id":"search","type":"web_search_tool_result"},{"dynamic":true,"future_mcp":"kept","id":"mcp","input":{"term":"sdk"},"name":"lookup","server_name":"catalog","type":"mcp_tool_use"},{"content":[{"text":"found","type":"text"}],"dynamic":true,"future_mcp_result":2,"tool_use_id":"mcp","type":"mcp_tool_result"},{"id":"client","input":{},"name":"local_weather","type":"tool_use"}]}],"max_tokens":64,"tools":[{"name":"web_search","type":"web_search_20250305","max_uses":2},{"type":"mcp_toolset","mcp_server_name":"catalog","default_config":{"enabled":false},"configs":{"lookup":{"enabled":true}}}],"mcp_servers":[{"name":"catalog","url":"https://mcp.example"}]}`
 	if string(got) != want {
 		t.Fatalf("request = %s\nwant = %s", got, want)
 	}
@@ -1755,7 +1903,7 @@ func TestResponseReplayIncludesSubsequentClientToolResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"model":"claude-3-haiku-20240307","messages":[{"role":"user","content":[{"text":"Research this","type":"text"}]},{"role":"assistant","content":[{"id":"search","input":{"query":"Anthropic"},"name":"web_search","type":"server_tool_use"},{"content":[{"encrypted_content":"cipher","title":"Example","type":"web_search_result","url":"https://example.com"}],"tool_use_id":"search","type":"web_search_tool_result"},{"id":"client","input":{},"name":"local_weather","type":"tool_use"}]},{"role":"user","content":[{"content":[{"text":"72F","type":"text"}],"tool_use_id":"client","type":"tool_result"}]}],"max_tokens":64,"output_config":{"effort":"high"}}`
+	want := `{"model":"claude-3-haiku-20240307","messages":[{"role":"user","content":[{"text":"Research this","type":"text"}]},{"role":"assistant","content":[{"id":"search","input":{"query":"Anthropic"},"name":"web_search","type":"server_tool_use"},{"content":[{"encrypted_content":"cipher","title":"Example","type":"web_search_result","url":"https://example.com"}],"tool_use_id":"search","type":"web_search_tool_result"},{"id":"client","input":{},"name":"local_weather","type":"tool_use"}]},{"role":"user","content":[{"content":[{"text":"72F","type":"text"}],"tool_use_id":"client","type":"tool_result"}]}],"max_tokens":64}`
 	if string(got) != want {
 		t.Fatalf("request = %s\nwant = %s", got, want)
 	}
@@ -1989,6 +2137,85 @@ func TestToolChoiceNonePassthroughAndForcedUseFallback(t *testing.T) {
 	}
 }
 
+func TestManualThinkingForcedToolUseFallback(t *testing.T) {
+	permissive := CreateAnthropic(ProviderSettings{}).Model("claude-3-haiku-20240307").(*anthropicLanguageModel)
+	hasThinkingFallbackWarning := func(warnings []Warning) bool {
+		for _, warning := range warnings {
+			if warning.Type == "compatibility" && strings.Contains(warning.Message, "not supported with this model or thinking configuration") {
+				return true
+			}
+		}
+		return false
+	}
+
+	req, warnings := permissive.buildRequest(GenerateOptions{
+		Thinking:   &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 1024},
+		Tools:      []Tool{{Name: "weather"}, {Name: "time"}},
+		ToolChoice: &ToolChoice{Type: "required", DisableParallelToolUse: true},
+	}, false)
+	if req.ToolChoice == nil || req.ToolChoice.Type != "auto" || !req.ToolChoice.DisableParallelToolUse {
+		t.Fatalf("tool_choice = %#v", req.ToolChoice)
+	}
+	if len(req.Tools) != 2 || !hasThinkingFallbackWarning(warnings) {
+		t.Fatalf("tools = %#v warnings = %#v", req.Tools, warnings)
+	}
+
+	req, warnings = permissive.buildRequest(GenerateOptions{
+		Thinking:   &ThinkingConfig{Type: ThinkingTypeEnabled},
+		Tools:      []Tool{{Name: "weather"}, {Name: "time"}},
+		ToolChoice: &ToolChoice{Type: "tool", Name: "weather"},
+	}, false)
+	if req.ToolChoice == nil || req.ToolChoice.Type != "auto" {
+		t.Fatalf("tool_choice = %#v", req.ToolChoice)
+	}
+	if len(req.Tools) != 1 || req.Tools[0].Name != "weather" {
+		t.Fatalf("tools = %#v", req.Tools)
+	}
+	if !hasThinkingFallbackWarning(warnings) {
+		t.Fatalf("warnings = %#v", warnings)
+	}
+
+	// Named tool matched nothing: keep original tools alongside auto fallback.
+	req, warnings = permissive.buildRequest(GenerateOptions{
+		Thinking:   &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 1024},
+		Tools:      []Tool{{Name: "weather"}, {Name: "time"}},
+		ToolChoice: &ToolChoice{Type: "tool", Name: "missing"},
+	}, false)
+	if req.ToolChoice == nil || req.ToolChoice.Type != "auto" || len(req.Tools) != 2 || !hasThinkingFallbackWarning(warnings) {
+		t.Fatalf("tool_choice = %#v tools = %#v warnings = %#v", req.ToolChoice, req.Tools, warnings)
+	}
+
+	for _, thinkingType := range []ThinkingType{ThinkingTypeAdaptive, ThinkingTypeBetweenTools} {
+		t.Run("preserved_"+string(thinkingType), func(t *testing.T) {
+			req, warnings := permissive.buildRequest(GenerateOptions{
+				Thinking:   &ThinkingConfig{Type: thinkingType},
+				Tools:      []Tool{{Name: "weather"}},
+				ToolChoice: &ToolChoice{Type: "required"},
+			}, false)
+			if req.Thinking == nil || req.Thinking.Type != string(thinkingType) {
+				t.Fatalf("thinking = %#v", req.Thinking)
+			}
+			if req.ToolChoice == nil || (req.ToolChoice.Type != "required" && req.ToolChoice.Type != "any") {
+				t.Fatalf("tool_choice = %#v", req.ToolChoice)
+			}
+			if len(warnings) != 0 {
+				t.Fatalf("warnings = %#v", warnings)
+			}
+		})
+	}
+
+	req, warnings = permissive.buildRequest(GenerateOptions{
+		Tools:      []Tool{{Name: "weather"}},
+		ToolChoice: &ToolChoice{Type: "required"},
+	}, false)
+	if req.ToolChoice == nil || (req.ToolChoice.Type != "required" && req.ToolChoice.Type != "any") {
+		t.Fatalf("tool_choice = %#v", req.ToolChoice)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %#v", warnings)
+	}
+}
+
 func TestNewProviderToolWireDeclarations(t *testing.T) {
 	one, tokens := 1, 2048
 	useCache := true
@@ -2020,21 +2247,22 @@ func TestNewProviderToolWireDeclarations(t *testing.T) {
 }
 
 func TestToolsetMemberInputWrapsAction(t *testing.T) {
-	result, err := parseGenerateResponse([]byte(`{"content":[{"type":"tool_use","id":"c1","name":"member","input":{"x":1},"toolset_name":"toolset"}]}`))
+	tools := []Tool{{Type: "computer_toolset_20260801"}}
+	result, err := parseGenerateResponse([]byte(`{"content":[{"type":"tool_use","id":"c1","name":"screenshot","input":{"x":1},"toolset_name":"computer"}]}`), tools)
 	if err != nil {
 		t.Fatal(err)
 	}
 	call := result.Content[0].(ToolCallContent)
-	if call.ToolsetName != "toolset" || string(call.Input) != `{"action":"member","x":1}` {
+	if call.ToolsetName != "computer" || string(call.Input) != `{"action":"screenshot","x":1}` {
 		t.Fatalf("call = %#v input = %s", call, call.Input)
 	}
 
-	result, err = parseGenerateResponse([]byte(`{"content":[{"type":"tool_use","id":"c2","name":"member","toolset_name":"toolset"}]}`))
+	result, err = parseGenerateResponse([]byte(`{"content":[{"type":"tool_use","id":"c2","name":"screenshot","toolset_name":"computer"}]}`), tools)
 	if err != nil {
 		t.Fatal(err)
 	}
 	call = result.Content[0].(ToolCallContent)
-	if string(call.Input) != `{"action":"member"}` {
+	if string(call.Input) != `{"action":"screenshot"}` {
 		t.Fatalf("nil input = %s", call.Input)
 	}
 
@@ -2137,7 +2365,10 @@ func TestFallbackReplayRoundTrip(t *testing.T) {
 	if len(blocks) != 1 || blocks[0].Type != "fallback" || blocks[0].From == nil || blocks[0].From.Model != "claude-opus-4-1" || blocks[0].To == nil || blocks[0].To.Model != "claude-sonnet-4-6" {
 		t.Fatalf("blocks = %#v", blocks)
 	}
-	parsed := parseContentBlocks(blocks)
+	parsed, err := parseContentBlocks(blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
 	fallback, ok := parsed[0].(FallbackContent)
 	if !ok || fallback.FromModel != "claude-opus-4-1" || fallback.ToModel != "claude-sonnet-4-6" {
 		t.Fatalf("parsed = %#v", parsed)
@@ -2161,7 +2392,10 @@ func TestCompactionSignatureReplay(t *testing.T) {
 	if len(blocks) != 1 || blocks[0].Type != "compaction" || blocks[0].Text != "summary" || blocks[0].Signature != "sig" {
 		t.Fatalf("blocks = %#v", blocks)
 	}
-	parsed := parseContentBlocks(blocks)
+	parsed, err := parseContentBlocks(blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
 	compaction, ok := parsed[0].(CompactionContent)
 	if !ok || compaction.Text != "summary" || compaction.Signature != "sig" {
 		t.Fatalf("parsed = %#v", parsed)
@@ -2169,11 +2403,12 @@ func TestCompactionSignatureReplay(t *testing.T) {
 }
 
 func TestToolsetMemberStreamInput(t *testing.T) {
+	tools := []Tool{{Type: "computer_toolset_20260801"}}
 	prefix := event("message_start", `{"message":{"id":"m","model":"c"}}`)
-	sse := prefix + event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"call","name":"member","toolset_name":"set","input":{"x":1}}}`) +
+	sse := prefix + event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"call","name":"screenshot","toolset_name":"computer","input":{"x":1}}}`) +
 		event("content_block_stop", `{"index":0}`) + event("message_stop", `{}`)
 	var call *StreamToolCall
-	for _, part := range parseStream(t, sse) {
+	for _, part := range parseStreamWithTools(t, sse, tools) {
 		if c, ok := part.(StreamToolCall); ok {
 			call = &c
 		}
@@ -2181,40 +2416,424 @@ func TestToolsetMemberStreamInput(t *testing.T) {
 	if call == nil {
 		t.Fatal("no StreamToolCall")
 	}
-	if call.ToolsetName != "set" {
+	if call.ToolsetName != "computer" {
 		t.Fatalf("toolset = %q", call.ToolsetName)
 	}
 	var input map[string]any
-	if err := json.Unmarshal(call.Input, &input); err != nil || input["action"] != "member" || input["x"] != float64(1) {
+	if err := json.Unmarshal(call.Input, &input); err != nil || input["action"] != "screenshot" || input["x"] != float64(1) {
 		t.Fatalf("input = %s", call.Input)
 	}
 
-	parsed := parseContentBlocks([]apiContentBlock{{Type: "tool_use", ID: "call", Name: "member", ToolsetName: "set", Input: map[string]any{"action": "custom", "x": 1}}})
+	parsed, err := parseContentBlocks([]apiContentBlock{{Type: "tool_use", ID: "call", Name: "screenshot", ToolsetName: "computer", Input: map[string]any{"action": "custom", "x": 1}}}, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
 	member, ok := parsed[0].(ToolCallContent)
 	if !ok {
 		t.Fatalf("parsed = %#v", parsed)
 	}
 	input = nil
-	if err := json.Unmarshal(member.Input, &input); err != nil || input["action"] != "custom" {
-		t.Fatalf("caller action overwritten: %s", member.Input)
+	if err := json.Unmarshal(member.Input, &input); err != nil || input["action"] != "screenshot" {
+		t.Fatalf("model-supplied action not overwritten with member name: %s", member.Input)
 	}
 
-	parsed = parseContentBlocks([]apiContentBlock{{Type: "tool_use", ID: "call", Name: "member", ToolsetName: "set", Input: "just-a-string"}})
-	member, ok = parsed[0].(ToolCallContent)
-	if !ok || string(member.Input) != `"just-a-string"` {
-		t.Fatalf("non-object input not preserved: %#v", parsed)
+	parsed, err = parseContentBlocks([]apiContentBlock{{Type: "tool_use", ID: "call", Name: "screenshot", ToolsetName: "computer", Input: "just-a-string"}}, tools)
+	if err == nil || parsed != nil {
+		t.Fatalf("non-object input accepted: %#v, err = %v", parsed, err)
+	}
+}
+
+func parseStreamWithTools(t *testing.T, sse string, tools []Tool) []StreamPart {
+	t.Helper()
+	out := make(chan StreamPart, 32)
+	parseSSEStreamWithTools(context.Background(), strings.NewReader(sse), out, nil, defaultMaxResponseBodyBytes, streamErrorMetadata{}, tools)
+	close(out)
+	var parts []StreamPart
+	for part := range out {
+		parts = append(parts, part)
+	}
+	return parts
+}
+
+func TestValidateToolsetMember(t *testing.T) {
+	wantMembers := []string{
+		"screenshot", "zoom", "left_click", "right_click", "middle_click", "double_click", "triple_click",
+		"left_click_drag", "mouse_move", "left_mouse_down", "left_mouse_up", "cursor_position",
+		"scroll", "type", "key", "hold_key", "wait",
+	}
+	if len(computerToolset20260801Members) != len(wantMembers) {
+		t.Fatalf("allowlist length = %d, want %d", len(computerToolset20260801Members), len(wantMembers))
+	}
+	for i, member := range wantMembers {
+		if computerToolset20260801Members[i] != member {
+			t.Fatalf("allowlist[%d] = %q, want %q", i, computerToolset20260801Members[i], member)
+		}
+	}
+
+	computerTools := func(configs map[string]MCPToolConfig) []Tool {
+		return []Tool{
+			{Name: "custom", InputSchema: map[string]any{"type": "object"}},
+			{Type: "computer_toolset_20260801", Configs: configs},
+		}
+	}
+
+	for _, member := range wantMembers {
+		if err := validateToolsetMember("computer", member, computerTools(nil)); err != nil {
+			t.Fatalf("member %q with default config failed: %v", member, err)
+		}
+	}
+	if err := validateToolsetMember("computer", "screenshot", computerTools(map[string]MCPToolConfig{
+		"screenshot": {Enabled: boolPtr(true)},
+		"left_click": {Enabled: boolPtr(false)},
+	})); err != nil {
+		t.Fatalf("explicitly enabled member failed: %v", err)
+	}
+	if err := validateToolsetMember("computer", "wait", computerTools(map[string]MCPToolConfig{
+		"wait": {Enabled: nil},
+	})); err != nil {
+		t.Fatalf("member with nil enabled failed: %v", err)
+	}
+
+	failures := []struct {
+		name       string
+		toolset    string
+		member     string
+		tools      []Tool
+		wantErrMsg string
+	}{
+		{"wrong toolset name", "bash", "screenshot", computerTools(nil), "Received an unavailable toolset member: bash.screenshot."},
+		{"empty toolset name", "", "screenshot", computerTools(nil), "Received an unavailable toolset member: .screenshot."},
+		{"unknown member", "computer", "teleport", computerTools(nil), "Received an unavailable toolset member: computer.teleport."},
+		{"nil tools", "computer", "screenshot", nil, "Received an unavailable toolset member: computer.screenshot."},
+		{"toolset not declared", "computer", "screenshot", []Tool{{ID: "anthropic.computer_20251124", Type: "computer_20251124"}}, "Received an unavailable toolset member: computer.screenshot."},
+		{"disabled member", "computer", "screenshot", computerTools(map[string]MCPToolConfig{"screenshot": {Enabled: boolPtr(false)}}), "Received an unavailable toolset member: computer.screenshot."},
+	}
+	for _, tt := range failures {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateToolsetMember(tt.toolset, tt.member, tt.tools)
+			if err == nil || err.Error() != tt.wantErrMsg {
+				t.Fatalf("err = %v, want %q", err, tt.wantErrMsg)
+			}
+			var dataErr *InvalidResponseDataError
+			if !errors.As(err, &dataErr) {
+				t.Fatalf("err type = %T, want *InvalidResponseDataError", err)
+			}
+		})
+	}
+}
+
+func TestToolsetMemberValidationGenerate(t *testing.T) {
+	enabled := true
+	disabled := false
+	declared := []Tool{{Type: "computer_toolset_20260801"}}
+
+	cases := []struct {
+		name      string
+		toolset   string
+		member    string
+		inputJSON string
+		tools     []Tool
+		wantErr   string
+	}{
+		{name: "valid screenshot", toolset: "computer", member: "screenshot", inputJSON: `{"coordinate":[10,20]}`, tools: declared},
+		{name: "valid explicitly enabled member", toolset: "computer", member: "screenshot", inputJSON: `{}`, tools: []Tool{{Type: "computer_toolset_20260801", Configs: map[string]MCPToolConfig{"screenshot": {Enabled: &enabled}, "left_click": {Enabled: &disabled}}}}},
+		{name: "unknown member", toolset: "computer", member: "unknown_action", inputJSON: `{}`, tools: declared, wantErr: "Received an unavailable toolset member: computer.unknown_action."},
+		{name: "disabled member", toolset: "computer", member: "screenshot", inputJSON: `{}`, tools: []Tool{{Type: "computer_toolset_20260801", Configs: map[string]MCPToolConfig{"screenshot": {Enabled: &disabled}}}}, wantErr: "Received an unavailable toolset member: computer.screenshot."},
+		{name: "wrong toolset name", toolset: "other_toolset", member: "screenshot", inputJSON: `{}`, tools: declared, wantErr: "Received an unavailable toolset member: other_toolset.screenshot."},
+		{name: "toolset undeclared nil tools", toolset: "computer", member: "screenshot", inputJSON: `{}`, tools: nil, wantErr: "Received an unavailable toolset member: computer.screenshot."},
+		{name: "toolset undeclared other tools", toolset: "computer", member: "screenshot", inputJSON: `{}`, tools: []Tool{{Name: "local_fn"}}, wantErr: "Received an unavailable toolset member: computer.screenshot."},
+		{name: "string input", toolset: "computer", member: "screenshot", inputJSON: `"just-a-string"`, tools: declared, wantErr: "Invalid toolset member input: expected an object."},
+		{name: "array input", toolset: "computer", member: "screenshot", inputJSON: `[1,2]`, tools: declared, wantErr: "Invalid toolset member input: expected an object."},
+		{name: "number input", toolset: "computer", member: "screenshot", inputJSON: `42`, tools: declared, wantErr: "Invalid toolset member input: expected an object."},
+		{name: "bool input", toolset: "computer", member: "screenshot", inputJSON: `true`, tools: declared, wantErr: "Invalid toolset member input: expected an object."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"id":"m","model":"claude-sonnet-5","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","id":"c1","name":` + mustJSONString(t, tc.member) + `,"toolset_name":` + mustJSONString(t, tc.toolset) + `,"input":` + tc.inputJSON + `}]}`
+			result, err := parseGenerateResponse([]byte(body), tc.tools)
+			assertToolsetMemberResult(t, result, err, tc.wantErr, tc.toolset, tc.member)
+
+			// End-to-end DoGenerate must pass request tools into response parsing.
+			fetcher := roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+				return jsonResponse(200, body), nil
+			}}
+			model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: fetcher}).Model("claude-sonnet-5")
+			result, err = model.DoGenerate(t.Context(), GenerateOptions{Tools: tc.tools, MaxTokens: 64})
+			assertToolsetMemberResult(t, result, err, tc.wantErr, tc.toolset, tc.member)
+		})
+	}
+
+	// Non-toolset tool calls keep existing behavior, even with non-object input.
+	parsed, err := parseContentBlocks([]apiContentBlock{{Type: "tool_use", ID: "c9", Name: "custom_tool", Input: "plain"}}, declared)
+	if err != nil || len(parsed) != 1 || string(parsed[0].(ToolCallContent).Input) != `"plain"` {
+		t.Fatalf("non-toolset tool call changed: %#v, err = %v", parsed, err)
+	}
+}
+
+func assertToolsetMemberResult(t *testing.T, result *GenerateResult, err error, wantErr, toolset, member string) {
+	t.Helper()
+	if wantErr != "" {
+		if err == nil {
+			t.Fatalf("expected error %q, got result %#v", wantErr, result)
+		}
+		var dataErr *InvalidResponseDataError
+		if !errors.As(err, &dataErr) {
+			t.Fatalf("err type = %T, want *InvalidResponseDataError (%v)", err, err)
+		}
+		if dataErr.Error() != wantErr {
+			t.Fatalf("err = %q, want %q", dataErr.Error(), wantErr)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	call, ok := result.Content[0].(ToolCallContent)
+	if !ok {
+		t.Fatalf("content = %#v", result.Content)
+	}
+	var input map[string]any
+	if err := json.Unmarshal(call.Input, &input); err != nil || input["action"] != member || call.ToolsetName != toolset {
+		t.Fatalf("call = %#v, input = %s, err = %v", call, call.Input, err)
+	}
+}
+
+func mustJSONString(t *testing.T, value string) string {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestToolsetMemberValidationStream(t *testing.T) {
+	enabled := true
+	disabled := false
+	declared := []Tool{{Type: "computer_toolset_20260801"}}
+	prefix := event("message_start", `{"message":{"id":"m","model":"c"}}`)
+
+	cases := []struct {
+		name       string
+		blocks     string
+		tools      []Tool
+		wantErr    string
+		wantMember string
+	}{
+		{
+			name: "valid streamed screenshot with deltas",
+			blocks: event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer"}}`) +
+				event("content_block_delta", `{"index":0,"delta":{"type":"input_json_delta","partial_json":"{\"coordinate\":"}}`) +
+				event("content_block_delta", `{"index":0,"delta":{"type":"input_json_delta","partial_json":"[3,4]}"}}`) +
+				event("content_block_stop", `{"index":0}`),
+			tools:      declared,
+			wantMember: "screenshot",
+		},
+		{
+			name: "explicitly enabled member passes",
+			blocks: event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer"}}`) +
+				event("content_block_stop", `{"index":0}`),
+			tools:      []Tool{{Type: "computer_toolset_20260801", Configs: map[string]MCPToolConfig{"screenshot": {Enabled: &enabled}, "left_click": {Enabled: &disabled}}}},
+			wantMember: "screenshot",
+		},
+		{
+			name: "unknown member rejected at content_block_start",
+			blocks: event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"bogus","toolset_name":"computer"}}`) +
+				event("content_block_stop", `{"index":0}`),
+			tools:   declared,
+			wantErr: "Received an unavailable toolset member: computer.bogus.",
+		},
+		{
+			name: "disabled member rejected at content_block_start",
+			blocks: event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"left_click","toolset_name":"computer"}}`) +
+				event("content_block_stop", `{"index":0}`),
+			tools:   []Tool{{Type: "computer_toolset_20260801", Configs: map[string]MCPToolConfig{"left_click": {Enabled: &disabled}}}},
+			wantErr: "Received an unavailable toolset member: computer.left_click.",
+		},
+		{
+			name: "wrong toolset name rejected",
+			blocks: event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"mcp"}}`) +
+				event("content_block_stop", `{"index":0}`),
+			tools:   declared,
+			wantErr: "Received an unavailable toolset member: mcp.screenshot.",
+		},
+		{
+			name: "toolset undeclared rejected",
+			blocks: event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer"}}`) +
+				event("content_block_stop", `{"index":0}`),
+			tools:   nil,
+			wantErr: "Received an unavailable toolset member: computer.screenshot.",
+		},
+		{
+			name: "string input via deltas rejected",
+			blocks: event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer"}}`) +
+				event("content_block_delta", `{"index":0,"delta":{"type":"input_json_delta","partial_json":"\"just-a-string\""}}`) +
+				event("content_block_stop", `{"index":0}`),
+			tools:   declared,
+			wantErr: "Invalid toolset member input: expected an object.",
+		},
+		{
+			name: "array input via deltas rejected",
+			blocks: event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer"}}`) +
+				event("content_block_delta", `{"index":0,"delta":{"type":"input_json_delta","partial_json":"[1,2]"}}`) +
+				event("content_block_stop", `{"index":0}`),
+			tools:   declared,
+			wantErr: "Invalid toolset member input: expected an object.",
+		},
+		{
+			name: "non-object initial input rejected",
+			blocks: event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer","input":"bad"}}`) +
+				event("content_block_stop", `{"index":0}`),
+			tools:   declared,
+			wantErr: "Invalid toolset member input: expected an object.",
+		},
+		{
+			name: "malformed JSON input rejected",
+			blocks: event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer"}}`) +
+				event("content_block_delta", `{"index":0,"delta":{"type":"input_json_delta","partial_json":"{broken"}}`) +
+				event("content_block_stop", `{"index":0}`),
+			tools:   declared,
+			wantErr: "Invalid toolset member input JSON.",
+		},
+	}
+
+	sseTail := event("message_delta", `{"delta":{"stop_reason":"tool_use"}}`) + event("message_stop", `{}`)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sse := prefix + tc.blocks + sseTail
+			parts := parseStreamWithTools(t, sse, tc.tools)
+			if tc.wantErr != "" {
+				assertStreamValidationError(t, parts, tc.wantErr)
+				return
+			}
+			var calls []StreamToolCall
+			for _, part := range parts {
+				switch p := part.(type) {
+				case StreamToolCall:
+					calls = append(calls, p)
+				case StreamError:
+					t.Fatalf("unexpected stream error: %v", p.Err)
+				}
+			}
+			if len(calls) != 1 {
+				t.Fatalf("StreamToolCall count = %d, want 1 (parts = %#v)", len(calls), parts)
+			}
+			var input map[string]any
+			if err := json.Unmarshal(calls[0].Input, &input); err != nil || input["action"] != tc.wantMember {
+				t.Fatalf("input = %s, err = %v", calls[0].Input, err)
+			}
+			if tc.name == "valid streamed screenshot with deltas" {
+				coord, ok := input["coordinate"].([]any)
+				if !ok || len(coord) != 2 || coord[0] != float64(3) {
+					t.Fatalf("coordinate not merged: %s", calls[0].Input)
+				}
+			}
+
+			// End-to-end DoStream must pass request tools into the stream parser.
+			fetcher := roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+				return textResponse(200, sse), nil
+			}}
+			model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: fetcher}).Model("claude-sonnet-5")
+			stream, err := model.DoStream(t.Context(), StreamOptions{Tools: tc.tools, MaxTokens: 64})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Cancel()
+			var streamed []StreamPart
+			for part := range stream.Stream {
+				streamed = append(streamed, part)
+			}
+			gotCall := false
+			for _, part := range streamed {
+				if _, ok := part.(StreamToolCall); ok {
+					gotCall = true
+				}
+			}
+			if !gotCall {
+				t.Fatalf("DoStream emitted no StreamToolCall: %#v", streamed)
+			}
+		})
+	}
+
+	t.Run("invalid member in message_start content rejected", func(t *testing.T) {
+		msgStart := event("message_start", `{"message":{"id":"m","model":"c","content":[{"type":"tool_use","id":"c1","name":"nope","toolset_name":"computer","input":{}}]}}`)
+		assertStreamValidationError(t, parseStreamWithTools(t, msgStart+sseTail, declared), "Received an unavailable toolset member: computer.nope.")
+
+		validMsgStart := event("message_start", `{"message":{"id":"m","model":"c","content":[{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer","input":{"x":1}}]}}`)
+		parts := parseStreamWithTools(t, validMsgStart+sseTail, declared)
+		gotCall := false
+		for _, part := range parts {
+			if _, ok := part.(StreamToolCall); ok {
+				gotCall = true
+			}
+		}
+		if !gotCall {
+			t.Fatalf("valid message_start toolset call rejected: %#v", parts)
+		}
+	})
+
+	// End-to-end DoStream for a failing streamed toolset call.
+	t.Run("DoStream surfaces validation error", func(t *testing.T) {
+		sse := prefix + event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer"}}`) +
+			event("content_block_stop", `{"index":0}`) + sseTail
+		fetcher := roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+			return textResponse(200, sse), nil
+		}}
+		model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: fetcher}).Model("claude-sonnet-5")
+		stream, err := model.DoStream(t.Context(), StreamOptions{
+			Tools:     []Tool{{Type: "computer_toolset_20260801", Configs: map[string]MCPToolConfig{"screenshot": {Enabled: &disabled}}}},
+			MaxTokens: 64,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Cancel()
+		var parts []StreamPart
+		for part := range stream.Stream {
+			parts = append(parts, part)
+		}
+		assertStreamValidationError(t, parts, "Received an unavailable toolset member: computer.screenshot.")
+	})
+}
+
+func assertStreamValidationError(t *testing.T, parts []StreamPart, wantMsg string) {
+	t.Helper()
+	for _, part := range parts {
+		if call, ok := part.(StreamToolCall); ok {
+			t.Fatalf("StreamToolCall emitted despite validation failure: %#v", call)
+		}
+	}
+	last := parts[len(parts)-1]
+	streamErr, ok := last.(StreamError)
+	if !ok {
+		t.Fatalf("last part = %#v, want StreamError", last)
+	}
+	var dataErr *InvalidResponseDataError
+	if !errors.As(streamErr.Err, &dataErr) {
+		t.Fatalf("stream error chain = %v (%T), want *InvalidResponseDataError", streamErr.Err, streamErr.Err)
+	}
+	if dataErr.Error() != wantMsg {
+		t.Fatalf("validation error = %q, want %q", dataErr.Error(), wantMsg)
 	}
 }
 
 func TestCitationSuppressionParity(t *testing.T) {
 	textWithCitation := apiContentBlock{Type: "text", Text: "answer", Citations: []Citation{{Type: "web_search_result_location", URL: "https://example.com", Title: "Example"}}}
-	withResults := parseContentBlocks([]apiContentBlock{textWithCitation, {Type: "web_search_tool_result", ToolUseID: "t", Content: []apiContentBlock{{Type: "web_search_result", URL: "https://example.com"}}}})
+	withResults, err := parseContentBlocks([]apiContentBlock{textWithCitation, {Type: "web_search_tool_result", ToolUseID: "t", Content: []apiContentBlock{{Type: "web_search_result", URL: "https://example.com"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, item := range withResults {
 		if source, ok := item.(SourceContent); ok {
 			t.Fatalf("generate emitted source despite results: %#v", source)
 		}
 	}
-	withoutResults := parseContentBlocks([]apiContentBlock{textWithCitation})
+	withoutResults, err := parseContentBlocks([]apiContentBlock{textWithCitation})
+	if err != nil {
+		t.Fatal(err)
+	}
 	found := false
 	for _, item := range withoutResults {
 		if source, ok := item.(SourceContent); ok && source.URL == "https://example.com" {
@@ -2291,5 +2910,1709 @@ func TestContentBlockStopRequiresObject(t *testing.T) {
 		if _, ok := parts[len(parts)-1].(StreamError); !ok {
 			t.Fatalf("payload %s parts = %#v", payload, parts)
 		}
+	}
+}
+
+func countMCPToolsets(tools []apiTool) int {
+	count := 0
+	for _, tool := range tools {
+		if tool.Type == "mcp_toolset" {
+			count++
+		}
+	}
+	return count
+}
+
+func TestMCPConnectorBetaGatesToolsets(t *testing.T) {
+	servers := []MCPServer{{Type: "url", Name: "server", URL: "https://mcp.example"}}
+	for _, tc := range []struct {
+		name         string
+		providerHdr  http.Header
+		anthropic    []string
+		wantBeta     string
+		wantExtra    string
+		wantToolsets int
+	}{
+		{name: "explicit 2025-04-04", anthropic: []string{"mcp-client-2025-04-04"}, wantBeta: "mcp-client-2025-04-04", wantToolsets: 0},
+		{name: "explicit 2025-11-20", anthropic: []string{"mcp-client-2025-11-20"}, wantBeta: "mcp-client-2025-11-20", wantToolsets: 1},
+		{name: "comma separated explicit 2025-11-20", anthropic: []string{"foo,mcp-client-2025-11-20"}, wantBeta: "mcp-client-2025-11-20", wantExtra: "foo", wantToolsets: 1},
+		{name: "default beta when none explicit", wantBeta: "mcp-client-2025-11-20", wantToolsets: 1},
+		{name: "explicit 2025-04-04 via provider header", providerHdr: http.Header{"anthropic-beta": []string{"mcp-client-2025-04-04"}}, wantBeta: "mcp-client-2025-04-04", wantToolsets: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var header http.Header
+			var rawBody []byte
+			fetch := roundTripFetcher{fn: func(req *http.Request) (*http.Response, error) {
+				header = req.Header.Clone()
+				rawBody, _ = io.ReadAll(req.Body)
+				return jsonResponse(200, `{"id":"id","content":[],"usage":{}}`), nil
+			}}
+			model := CreateAnthropic(ProviderSettings{Headers: tc.providerHdr, Fetch: fetch}).Model("claude-3-haiku-20240307", ModelOptions{
+				MCPServers:    servers,
+				AnthropicBeta: tc.anthropic,
+			})
+			if _, err := model.DoGenerate(context.Background(), GenerateOptions{MaxTokens: 16}); err != nil {
+				t.Fatal(err)
+			}
+			betas := header.Values("anthropic-beta")
+			count := 0
+			hasExtra := false
+			for _, beta := range betas {
+				if beta == tc.wantBeta {
+					count++
+				}
+				if beta == tc.wantExtra && tc.wantExtra != "" {
+					hasExtra = true
+				}
+				if tc.wantBeta != defaultMCPBeta && beta == defaultMCPBeta {
+					t.Fatalf("unexpected default MCP beta in %v", betas)
+				}
+			}
+			if count != 1 {
+				t.Fatalf("want beta %q exactly once in %v", tc.wantBeta, betas)
+			}
+			if hasExtra != (tc.wantExtra != "") {
+				t.Fatalf("comma-split companion beta %q presence = %v in %v", tc.wantExtra, hasExtra, betas)
+			}
+			var body apiMessagesRequest
+			if err := json.Unmarshal(rawBody, &body); err != nil {
+				t.Fatal(err)
+			}
+			if got := countMCPToolsets(body.Tools); got != tc.wantToolsets {
+				t.Fatalf("mcp_toolset count = %d, want %d (tools = %#v)", got, tc.wantToolsets, body.Tools)
+			}
+		})
+	}
+}
+
+func TestMCPBetaConflictFailsRequests(t *testing.T) {
+	fetch := &captureFetcher{}
+	model := CreateAnthropic(ProviderSettings{Fetch: fetch}).Model("claude-3-haiku-20240307", ModelOptions{
+		MCPServers:    []MCPServer{{Name: "server"}},
+		AnthropicBeta: []string{"mcp-client-2025-04-04", "mcp-client-2025-11-20"},
+	})
+	const wantMsg = "Select only one MCP connector beta across headers and anthropicBeta."
+	if _, err := model.DoGenerate(context.Background(), GenerateOptions{MaxTokens: 16}); err == nil || !strings.Contains(err.Error(), wantMsg) {
+		t.Fatalf("DoGenerate error = %v, want %q", err, wantMsg)
+	}
+	if _, err := model.DoStream(context.Background(), StreamOptions{MaxTokens: 16}); err == nil || !strings.Contains(err.Error(), wantMsg) {
+		t.Fatalf("DoStream error = %v, want %q", err, wantMsg)
+	}
+	if fetch.request != nil {
+		t.Fatal("conflicting request reached the transport")
+	}
+
+	conflictModel := CreateAnthropic(ProviderSettings{
+		Headers: http.Header{"anthropic-beta": []string{"mcp-client-2025-04-04"}},
+		Fetch:   fetch,
+	}).Model("claude-3-haiku-20240307", ModelOptions{AnthropicBeta: []string{"mcp-client-2025-11-20"}})
+	if _, err := conflictModel.DoGenerate(context.Background(), GenerateOptions{MaxTokens: 16}); err == nil || !strings.Contains(err.Error(), wantMsg) {
+		t.Fatalf("DoGenerate header conflict error = %v, want %q", err, wantMsg)
+	}
+}
+
+func TestMCPJSONResponseToolDisablesServers(t *testing.T) {
+	schema := map[string]any{"type": "object", "properties": map[string]any{"answer": map[string]any{"type": "string"}}}
+	for _, tc := range []struct {
+		name       string
+		toolChoice *ToolChoice
+		wantOff    bool
+	}{
+		{name: "tool choice none", toolChoice: &ToolChoice{Type: "none"}, wantOff: true},
+		{name: "named tool choice", toolChoice: &ToolChoice{Type: "tool", Name: "weather"}, wantOff: true},
+		{name: "auto tool choice keeps allowlist", toolChoice: &ToolChoice{Type: "auto"}, wantOff: false},
+		{name: "no tool choice keeps allowlist", toolChoice: nil, wantOff: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalConfig := &ToolConfiguration{Enabled: true, AllowedTools: []string{"lookup", "search"}}
+			modelOpts := ModelOptions{
+				StructuredOutputMode: StructuredOutputModeJSONTool,
+				MCPServers:           []MCPServer{{Type: "url", Name: "catalog", URL: "https://mcp.example", ToolConfiguration: originalConfig}},
+			}
+			model := CreateAnthropic(ProviderSettings{}).Model("claude-3-haiku-20240307", modelOpts).(*anthropicLanguageModel)
+			req, _, _, _, err := model.buildRequestWithOptions(GenerateOptions{
+				MaxTokens:        64,
+				StructuredOutput: &StructuredOutput{Schema: schema},
+				ToolChoice:       tc.toolChoice,
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// With default mcp-client-2025-11-20, restrictions are carried on
+			// mcp_toolset entries and omitted from mcp_servers.tool_configuration.
+			if req.MCPServers[0].ToolConfiguration != nil {
+				t.Fatalf("server ToolConfiguration = %#v, want nil on mcp-client-2025-11-20", req.MCPServers[0].ToolConfiguration)
+			}
+			if len(req.Tools) != 2 || req.Tools[1].Type != "mcp_toolset" {
+				t.Fatalf("expected json tool and mcp_toolset, got %#v", req.Tools)
+			}
+			toolset := req.Tools[1]
+			if toolset.DefaultConfig == nil || toolset.DefaultConfig.Enabled == nil || *toolset.DefaultConfig.Enabled {
+				t.Fatalf("toolset DefaultConfig = %#v, want enabled=false", toolset.DefaultConfig)
+			}
+			if tc.wantOff && len(toolset.Configs) != 0 {
+				t.Fatalf("toolset Configs should be empty when disabled, got %#v", toolset.Configs)
+			}
+			if !tc.wantOff && len(toolset.Configs) != 2 {
+				t.Fatalf("toolset Configs should keep allowlist, got %#v", toolset.Configs)
+			}
+			// Caller's config must never be mutated across calls.
+			if originalConfig.Enabled != true || len(originalConfig.AllowedTools) != 2 {
+				t.Fatalf("caller ToolConfiguration mutated: %#v", originalConfig)
+			}
+		})
+	}
+
+	t.Run("tool choice none without JSON tool still disables toolset", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-3-haiku-20240307", ModelOptions{
+			MCPServers: []MCPServer{{Name: "catalog", ToolConfiguration: &ToolConfiguration{AllowedTools: []string{"lookup"}}}},
+		}).(*anthropicLanguageModel)
+		req, _, _, _, err := model.buildRequestWithOptions(GenerateOptions{MaxTokens: 16, ToolChoice: &ToolChoice{Type: "none"}}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Tools) != 1 || req.Tools[0].Type != "mcp_toolset" || req.Tools[0].DefaultConfig == nil || req.Tools[0].DefaultConfig.Enabled == nil || *req.Tools[0].DefaultConfig.Enabled || len(req.Tools[0].Configs) != 0 {
+			t.Fatalf("toolset under tool_choice none = %#v", req.Tools)
+		}
+	})
+}
+
+func TestMCPAllowedToolsToolsetRegression(t *testing.T) {
+	for _, cfg := range []*ToolConfiguration{
+		{Enabled: true, AllowedTools: []string{"lookup"}},
+		{AllowedTools: []string{"lookup"}},
+	} {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-3-haiku-20240307", ModelOptions{
+			MCPServers: []MCPServer{{Name: "catalog", ToolConfiguration: cfg}},
+		}).(*anthropicLanguageModel)
+		req, _, _, _, err := model.buildRequestWithOptions(GenerateOptions{MaxTokens: 16}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Tools) != 1 || req.Tools[0].Type != "mcp_toolset" || req.Tools[0].DefaultConfig == nil || req.Tools[0].DefaultConfig.Enabled == nil || *req.Tools[0].DefaultConfig.Enabled {
+			t.Fatalf("toolset DefaultConfig = %#v", req.Tools)
+		}
+		if enabled := req.Tools[0].Configs["lookup"].Enabled; enabled == nil || !*enabled {
+			t.Fatalf("toolset Configs = %#v", req.Tools[0].Configs)
+		}
+	}
+}
+
+func TestNewModelIDConstants(t *testing.T) {
+	if ModelClaudeFable52 != ModelID("claude-fable-5-2") {
+		t.Fatalf("ModelClaudeFable52 = %q", ModelClaudeFable52)
+	}
+	if ModelClaudeOpus56 != ModelID("claude-opus-5-6") {
+		t.Fatalf("ModelClaudeOpus56 = %q", ModelClaudeOpus56)
+	}
+	if ModelClaudeSonnet56 != ModelID("claude-sonnet-5-6") {
+		t.Fatalf("ModelClaudeSonnet56 = %q", ModelClaudeSonnet56)
+	}
+}
+
+// Always-on adaptive thinking (canBeDisabled: false, modes: ["adaptive"]),
+// structured output, all five efforts, no sampling, no forced tool use.
+var adaptiveAlwaysOnNoForcedToolUseCapabilities = ModelCapabilities{
+	MaxOutputTokens:                        128000,
+	StructuredOutput:                       true,
+	RejectsSampling:                        true,
+	SupportsAdaptiveThinking:               true,
+	SupportsXhighEffort:                    true,
+	RejectsThinkingDisabledAboveHighEffort: true,
+	RejectsThinkingDisabled:                true,
+	RejectsBudgetThinking:                  true,
+	RejectsForcedToolUse:                   true,
+}
+
+// 5-6 models additionally enforce preserved thinking prefixes and strict schemas.
+var strictDropBlockAlwaysOnNoForcedToolUseCapabilities = ModelCapabilities{
+	MaxOutputTokens:                        128000,
+	StructuredOutput:                       true,
+	RejectsSampling:                        true,
+	SupportsAdaptiveThinking:               true,
+	SupportsXhighEffort:                    true,
+	RejectsThinkingDisabledAboveHighEffort: true,
+	RejectsThinkingDisabled:                true,
+	RejectsBudgetThinking:                  true,
+	RejectsForcedToolUse:                   true,
+	DefaultPrefixMismatchBehavior:          "drop_block",
+	StrictSchemaEnforcement:                true,
+}
+
+func TestModelCapabilitiesNewModels(t *testing.T) {
+	tests := map[string]ModelCapabilities{
+		"claude-fable-5-2":  adaptiveAlwaysOnNoForcedToolUseCapabilities,
+		"claude-opus-5-6":   strictDropBlockAlwaysOnNoForcedToolUseCapabilities,
+		"claude-sonnet-5-6": strictDropBlockAlwaysOnNoForcedToolUseCapabilities,
+	}
+	for modelID, want := range tests {
+		t.Run(modelID, func(t *testing.T) {
+			if got := ModelCapabilitiesForID(modelID); got != want {
+				t.Fatalf("ModelCapabilitiesForID(%q) = %+v, want %+v", modelID, got, want)
+			}
+			got, known := modelCapabilities(modelID)
+			if !known || got != want {
+				t.Fatalf("modelCapabilities(%q) = (%+v, %v), want (%+v, true)", modelID, got, known, want)
+			}
+		})
+	}
+}
+
+func TestModelCapabilitiesMatchUpstreamAudit(t *testing.T) {
+	budgetRejectedAboveHighEffortOnly := ModelCapabilities{
+		MaxOutputTokens:                        128000,
+		StructuredOutput:                       true,
+		RejectsSampling:                        true,
+		SupportsAdaptiveThinking:               true,
+		SupportsXhighEffort:                    true,
+		RejectsThinkingDisabledAboveHighEffort: true,
+		RejectsBudgetThinking:                  true,
+	}
+	budgetRejectedCanDisableAlways := ModelCapabilities{
+		MaxOutputTokens:          128000,
+		StructuredOutput:         true,
+		RejectsSampling:          true,
+		SupportsAdaptiveThinking: true,
+		SupportsXhighEffort:      true,
+		RejectsBudgetThinking:    true,
+	}
+	tests := []struct {
+		id    string
+		want  ModelCapabilities
+		known bool
+	}{
+		{"claude-sonnet-5-5", ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, RejectsSampling: true, SupportsAdaptiveThinking: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true, RejectsForcedToolUse: true, SupportsBetweenToolsThinking: true}, true},
+		{"claude-opus-5-5", ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, RejectsSampling: true, SupportsAdaptiveThinking: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true, RejectsForcedToolUse: true}, true},
+		{"claude-haiku-5-5", budgetRejectedAboveHighEffortOnly, true},
+		{"claude-opus-5", budgetRejectedAboveHighEffortOnly, true},
+		{"claude-fable-5-1", adaptiveAlwaysOnNoForcedToolUseCapabilities, true},
+		{"claude-fable-5", ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, RejectsSampling: true, SupportsAdaptiveThinking: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true}, true},
+		{"claude-opus-4-8", budgetRejectedCanDisableAlways, true},
+		{"claude-opus-4-7", budgetRejectedCanDisableAlways, true},
+		{"claude-sonnet-5", budgetRejectedCanDisableAlways, true},
+		{"claude-sonnet-4-6", ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true}, true},
+		{"claude-opus-4-6", ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true}, true},
+		{"claude-sonnet-4-5", ModelCapabilities{MaxOutputTokens: 64000, StructuredOutput: true}, true},
+		{"claude-opus-4-5", ModelCapabilities{MaxOutputTokens: 64000, StructuredOutput: true}, true},
+		{"claude-haiku-4-5", ModelCapabilities{MaxOutputTokens: 64000, StructuredOutput: true}, true},
+		{"claude-haiku-4-5-20251001", ModelCapabilities{MaxOutputTokens: 64000, StructuredOutput: true}, true},
+		{"claude-opus-4-1", ModelCapabilities{MaxOutputTokens: 32000, StructuredOutput: true}, true},
+		{"claude-sonnet-4-20250514", ModelCapabilities{MaxOutputTokens: 64000}, true},
+		{"claude-opus-4-20250514", ModelCapabilities{MaxOutputTokens: 32000}, true},
+		{"claude-3-haiku-20240307", ModelCapabilities{MaxOutputTokens: 4096}, true},
+		{"claude-sonnet-6", ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, RejectsSampling: true, SupportsAdaptiveThinking: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true}, false},
+		{"claude-3-5-sonnet-20241022", ModelCapabilities{MaxOutputTokens: 4096}, false},
+		{"gpt-4o", ModelCapabilities{MaxOutputTokens: 4096}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.id, func(t *testing.T) {
+			got, known := modelCapabilities(tc.id)
+			if known != tc.known || got != tc.want {
+				t.Fatalf("modelCapabilities(%q) = (%+v, %v), want (%+v, %v)", tc.id, got, known, tc.want, tc.known)
+			}
+			if public := ModelCapabilitiesForID(tc.id); public != tc.want {
+				t.Fatalf("ModelCapabilitiesForID(%q) = %+v, want %+v", tc.id, public, tc.want)
+			}
+		})
+	}
+}
+
+func TestBudgetThinkingRejectionFallsBackToAdaptive(t *testing.T) {
+	for _, modelID := range []string{"claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5"} {
+		t.Run(modelID, func(t *testing.T) {
+			caps := ModelCapabilitiesForID(modelID)
+			if !caps.RejectsBudgetThinking {
+				t.Fatalf("RejectsBudgetThinking = false for %q, want true", modelID)
+			}
+
+			model := CreateAnthropic(ProviderSettings{}).Model(modelID).(*anthropicLanguageModel)
+			req, warnings := model.buildRequest(GenerateOptions{
+				Thinking: &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 2048},
+			}, false)
+			if req.Thinking == nil || req.Thinking.Type != "adaptive" || req.Thinking.BudgetTokens != 0 {
+				t.Fatalf("thinking = %#v, want adaptive with no budget", req.Thinking)
+			}
+			if len(warnings) != 1 || warnings[0].Type != "compatibility" || !strings.Contains(warnings[0].Message, "budget-based") || !strings.Contains(warnings[0].Message, `"adaptive"`) {
+				t.Fatalf("warnings = %#v, want one compatibility fallback warning to adaptive", warnings)
+			}
+
+			// Model-level default thinking options take the same fallback path.
+			defaultModel := CreateAnthropic(ProviderSettings{}).Model(modelID, ModelOptions{
+				Thinking: &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 1024},
+			}).(*anthropicLanguageModel)
+			req, warnings = defaultModel.buildRequest(GenerateOptions{}, false)
+			if req.Thinking == nil || req.Thinking.Type != "adaptive" || len(warnings) != 1 || warnings[0].Type != "compatibility" {
+				t.Fatalf("model-default thinking = %#v warnings = %#v", req.Thinking, warnings)
+			}
+		})
+	}
+
+	// Budget-capable models keep enabled thinking unchanged.
+	budgetModel := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6").(*anthropicLanguageModel)
+	req, warnings := budgetModel.buildRequest(GenerateOptions{
+		Thinking: &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 2048},
+	}, false)
+	if req.Thinking == nil || req.Thinking.Type != "enabled" || req.Thinking.BudgetTokens != 2048 || len(warnings) != 0 {
+		t.Fatalf("budget-capable model thinking = %#v warnings = %#v", req.Thinking, warnings)
+	}
+}
+
+func TestModelCapabilitiesFamilyPrecedenceAndVariants(t *testing.T) {
+	sonnet56 := ModelCapabilitiesForID("claude-sonnet-5-6")
+	if sonnet5 := ModelCapabilitiesForID("claude-sonnet-5"); sonnet56 != strictDropBlockAlwaysOnNoForcedToolUseCapabilities || sonnet56 == sonnet5 {
+		t.Fatalf("claude-sonnet-5-6 resolved to %+v; claude-sonnet-5 is %+v", sonnet56, sonnet5)
+	}
+	opus56 := ModelCapabilitiesForID("claude-opus-5-6")
+	if opus5 := ModelCapabilitiesForID("claude-opus-5"); opus56 != strictDropBlockAlwaysOnNoForcedToolUseCapabilities || opus56 == opus5 {
+		t.Fatalf("claude-opus-5-6 resolved to %+v; claude-opus-5 is %+v", opus56, opus5)
+	}
+	fable52 := ModelCapabilitiesForID("claude-fable-5-2")
+	if fable5 := ModelCapabilitiesForID("claude-fable-5"); fable52 != adaptiveAlwaysOnNoForcedToolUseCapabilities || fable52 == fable5 {
+		t.Fatalf("claude-fable-5-2 resolved to %+v; claude-fable-5 is %+v", fable52, fable5)
+	}
+	// Must not be captured by the 5-5 families either (5-5 has different thinking/forced-use fields).
+	if sonnet56 == ModelCapabilitiesForID("claude-sonnet-5-5") || opus56 == ModelCapabilitiesForID("claude-opus-5-5") {
+		t.Fatalf("5-6 capabilities collided with 5-5 capabilities")
+	}
+
+	for _, tc := range []struct {
+		variant string
+		family  string
+	}{
+		{"claude-sonnet-5-6-20270101", "claude-sonnet-5-6"},
+		{"claude-sonnet-5-6@20270101", "claude-sonnet-5-6"},
+		{"claude-opus-5-6-20270101", "claude-opus-5-6"},
+		{"claude-opus-5-6@20270101", "claude-opus-5-6"},
+		{"claude-fable-5-2-20270101", "claude-fable-5-2"},
+		{"claude-fable-5-2@20270101", "claude-fable-5-2"},
+		{"claude-sonnet-5-5-20260101", "claude-sonnet-5-5"},
+		{"claude-opus-5-5-20260101", "claude-opus-5-5"},
+		{"claude-opus-5-20260201", "claude-opus-5"},
+		{"claude-sonnet-5-20260201", "claude-sonnet-5"},
+		{"claude-opus-4-8-20260101", "claude-opus-4-8"},
+		{"claude-opus-4-7-20260101", "claude-opus-4-7"},
+	} {
+		t.Run(tc.variant, func(t *testing.T) {
+			want := ModelCapabilitiesForID(tc.family)
+			got, known := modelCapabilities(tc.variant)
+			if !known || got != want {
+				t.Fatalf("modelCapabilities(%q) = (%+v, %v), want family %s %+v with known=true", tc.variant, got, known, tc.family, want)
+			}
+		})
+	}
+}
+
+func TestReasoningEffortNoneFallbacks(t *testing.T) {
+	t.Run("between_tools fallback when thinking cannot be disabled", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-5-5").(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{Reasoning: &ReasoningOptions{Effort: ReasoningNone}}, false)
+		if req.Thinking == nil || req.Thinking.Type != "between_tools" {
+			t.Fatalf("thinking = %#v, want between_tools", req.Thinking)
+		}
+		wantMsg := "reasoning 'none' is not supported by claude-sonnet-5-5; thinking cannot be disabled. Using 'between_tools' thinking, the lowest thinking setting, instead."
+		if len(warnings) != 1 || warnings[0].Type != "compatibility" || warnings[0].Message != wantMsg {
+			t.Fatalf("warnings = %#v, want compatibility warning %q", warnings, wantMsg)
+		}
+	})
+
+	t.Run("low effort fallback when adaptive only without between_tools", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-fable-5").(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{Reasoning: &ReasoningOptions{Effort: ReasoningNone}}, false)
+		if req.Thinking != nil {
+			t.Fatalf("thinking = %#v, want omitted", req.Thinking)
+		}
+		if req.OutputConfig == nil || req.OutputConfig.Effort != "low" {
+			t.Fatalf("outputConfig = %#v, want effort low", req.OutputConfig)
+		}
+		wantMsg := "reasoning 'none' is not supported by claude-fable-5; it always uses adaptive thinking. Using effort 'low' to minimize thinking instead."
+		if len(warnings) != 1 || warnings[0].Type != "compatibility" || warnings[0].Message != wantMsg {
+			t.Fatalf("warnings = %#v, want compatibility warning %q", warnings, wantMsg)
+		}
+	})
+
+	t.Run("disabled when model can disable thinking", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5").(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{Reasoning: &ReasoningOptions{Effort: ReasoningNone}}, false)
+		if req.Thinking == nil || req.Thinking.Type != "disabled" || len(warnings) != 0 {
+			t.Fatalf("thinking = %#v warnings = %#v, want disabled with no warnings", req.Thinking, warnings)
+		}
+	})
+}
+
+func TestReasoningEffortRounding(t *testing.T) {
+	t.Run("xhigh rounds down to high without xhigh support", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6").(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{Reasoning: &ReasoningOptions{Effort: ReasoningXHigh}}, false)
+		if req.OutputConfig == nil || req.OutputConfig.Effort != "high" {
+			t.Fatalf("outputConfig = %#v, want effort high", req.OutputConfig)
+		}
+		if req.Thinking == nil || req.Thinking.Type != "adaptive" || req.Thinking.Display != "summarized" {
+			t.Fatalf("thinking = %#v, want adaptive summarized", req.Thinking)
+		}
+		if len(warnings) != 1 || warnings[0].Type != "compatibility" || !strings.Contains(warnings[0].Message, `reasoning "xhigh" is not directly supported by this model. mapped to effort "high".`) {
+			t.Fatalf("warnings = %#v, want effort mapping compatibility warning", warnings)
+		}
+	})
+
+	t.Run("xhigh preserved when supported", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-5-5").(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{Reasoning: &ReasoningOptions{Effort: ReasoningXHigh}}, false)
+		if req.OutputConfig == nil || req.OutputConfig.Effort != "xhigh" || len(warnings) != 0 {
+			t.Fatalf("outputConfig = %#v warnings = %#v, want effort xhigh with no warnings", req.OutputConfig, warnings)
+		}
+	})
+
+	t.Run("minimal rounds up to low when no lower level supported", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6").(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{Reasoning: &ReasoningOptions{Effort: ReasoningMinimal}}, false)
+		if req.OutputConfig == nil || req.OutputConfig.Effort != "low" || len(warnings) != 1 || warnings[0].Type != "compatibility" {
+			t.Fatalf("outputConfig = %#v warnings = %#v, want effort low with compatibility warning", req.OutputConfig, warnings)
+		}
+	})
+
+	t.Run("budget-only model maps effort to budget", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5").(*anthropicLanguageModel)
+		req, _ := model.buildRequest(GenerateOptions{Reasoning: &ReasoningOptions{Effort: ReasoningMedium}}, false)
+		if req.Thinking == nil || req.Thinking.Type != "enabled" || req.Thinking.BudgetTokens != 19200 {
+			t.Fatalf("thinking = %#v, want enabled with budget 19200 (30%% of 64000)", req.Thinking)
+		}
+	})
+}
+
+func TestReasoningBudgetTokensAndFallbacks(t *testing.T) {
+	model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6").(*anthropicLanguageModel)
+	req, warnings := model.buildRequest(GenerateOptions{MaxTokens: 8000, Reasoning: &ReasoningOptions{BudgetTokens: intPtr(4096)}}, false)
+	if req.Thinking == nil || req.Thinking.Type != "enabled" || req.Thinking.BudgetTokens != 4096 || req.MaxTokens != 12096 {
+		t.Fatalf("request thinking = %#v maxTokens = %d, want enabled budget 4096 and maxTokens 12096", req.Thinking, req.MaxTokens)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %#v, want none for budget-capable model", warnings)
+	}
+
+	_, _, _, _, err := model.buildRequestWithOptions(GenerateOptions{Reasoning: &ReasoningOptions{BudgetTokens: intPtr(100)}}, false)
+	if err == nil || !strings.Contains(err.Error(), "thinking budget must be zero to use the default or at least 1024 tokens, got 100") {
+		t.Fatalf("error = %v, want minimum thinking budget validation error", err)
+	}
+
+	budgetRejected := CreateAnthropic(ProviderSettings{}).Model("claude-opus-4-7").(*anthropicLanguageModel)
+	req, warnings = budgetRejected.buildRequest(GenerateOptions{Reasoning: &ReasoningOptions{BudgetTokens: intPtr(4096)}}, false)
+	if req.Thinking == nil || req.Thinking.Type != "adaptive" || len(warnings) != 1 || warnings[0].Type != "compatibility" {
+		t.Fatalf("thinking = %#v warnings = %#v, want capability fallback to adaptive", req.Thinking, warnings)
+	}
+}
+
+func TestExplicitThinkingOverridesReasoning(t *testing.T) {
+	model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5").(*anthropicLanguageModel)
+	req, warnings := model.buildRequest(GenerateOptions{
+		Thinking:  &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 2048},
+		Reasoning: &ReasoningOptions{Effort: ReasoningNone},
+	}, false)
+	if req.Thinking == nil || req.Thinking.Type != "enabled" || req.Thinking.BudgetTokens != 2048 {
+		t.Fatalf("thinking = %#v, want explicit enabled thinking budget 2048", req.Thinking)
+	}
+	for _, w := range warnings {
+		if strings.Contains(w.Message, "reasoning") {
+			t.Fatalf("unexpected reasoning warning when explicit Thinking is set: %#v", w)
+		}
+	}
+
+	adaptiveModel := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6").(*anthropicLanguageModel)
+	req, _ = adaptiveModel.buildRequest(GenerateOptions{
+		Thinking:  &ThinkingConfig{Type: ThinkingTypeDisabled},
+		Reasoning: &ReasoningOptions{Effort: ReasoningXHigh},
+	}, false)
+	if req.Thinking == nil || req.Thinking.Type != "disabled" || req.OutputConfig != nil {
+		t.Fatalf("thinking = %#v outputConfig = %#v, want explicit disabled thinking and no output_config", req.Thinking, req.OutputConfig)
+	}
+}
+
+func TestServiceTierRequestOption(t *testing.T) {
+	for _, tier := range []string{"auto", "standard_only"} {
+		t.Run(tier, func(t *testing.T) {
+			model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6", ModelOptions{ServiceTier: tier}).(*anthropicLanguageModel)
+			req, warnings := model.buildRequest(GenerateOptions{}, false)
+			if req.ServiceTier != tier || len(warnings) != 0 {
+				t.Fatalf("ServiceTier = %q warnings = %#v, want %q with no warnings", req.ServiceTier, warnings, tier)
+			}
+			body, err := json.Marshal(req)
+			if err != nil {
+				t.Fatalf("marshal request: %v", err)
+			}
+			if !strings.Contains(string(body), `"service_tier":"`+tier+`"`) {
+				t.Fatalf("request JSON = %s, want service_tier %q", body, tier)
+			}
+		})
+	}
+
+	t.Run("unset omits service_tier", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6").(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{}, false)
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		if req.ServiceTier != "" || strings.Contains(string(body), "service_tier") || len(warnings) != 0 {
+			t.Fatalf("ServiceTier = %q body = %s warnings = %#v, want omitted with no warnings", req.ServiceTier, body, warnings)
+		}
+	})
+
+	for _, tier := range []string{"priority", "standard"} {
+		t.Run("unsupported "+tier, func(t *testing.T) {
+			model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6", ModelOptions{ServiceTier: tier}).(*anthropicLanguageModel)
+			req, warnings := model.buildRequest(GenerateOptions{}, false)
+			body, err := json.Marshal(req)
+			if err != nil {
+				t.Fatalf("marshal request: %v", err)
+			}
+			if req.ServiceTier != "" || strings.Contains(string(body), "service_tier") {
+				t.Fatalf("ServiceTier = %q body = %s, want service_tier omitted", req.ServiceTier, body)
+			}
+			wantMsg := `serviceTier "` + tier + `" is not supported by anthropic. Use "auto" or "standard_only".`
+			if len(warnings) != 1 || warnings[0].Type != "unsupported" || warnings[0].Message != wantMsg {
+				t.Fatalf("warnings = %#v, want one unsupported warning %q", warnings, wantMsg)
+			}
+		})
+	}
+}
+
+func TestInlineToolChoiceConflicts(t *testing.T) {
+	jsonToolOpts := ModelOptions{
+		MidConversationSystemMessages: true,
+		StructuredOutputMode:          StructuredOutputModeJSONTool,
+	}
+	jsonFormat := &ResponseFormat{Type: "json", Schema: map[string]any{"type": "object", "properties": map[string]any{}}}
+
+	promptWithInline := func(tool Tool) []Message {
+		return []Message{
+			UserMessage{Content: []UserContent{TextContent{Text: "hi"}}},
+			SystemMessage{ToolChanges: []ToolChange{ToolAdditionByValue{Tool: tool}}},
+		}
+	}
+
+	runReject := func(t *testing.T, modelID string, modelOpts ModelOptions, opts GenerateOptions, wantMessage string) {
+		t.Helper()
+		var calls atomic.Int32
+		fetch := roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return jsonResponse(200, `{"id":"msg_1","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{}}`), nil
+		}}
+		p := CreateAnthropic(ProviderSettings{Fetch: fetch})
+		model := p.Model(modelID, modelOpts)
+
+		_, err := model.DoGenerate(context.Background(), opts)
+		var invalidArg *InvalidArgumentError
+		if !errors.As(err, &invalidArg) {
+			t.Fatalf("DoGenerate error = %v, want *InvalidArgumentError", err)
+		}
+		if invalidArg.Argument != "toolChoice" || invalidArg.Message != wantMessage || !strings.Contains(err.Error(), wantMessage) {
+			t.Fatalf("InvalidArgumentError = %#v (%v), want message %q", invalidArg, err, wantMessage)
+		}
+		_, streamErr := model.DoStream(context.Background(), StreamOptions(opts))
+		if !errors.As(streamErr, &invalidArg) || invalidArg.Message != wantMessage {
+			t.Fatalf("DoStream error = %v, want InvalidArgumentError %q", streamErr, wantMessage)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("HTTP calls = %d, want 0 (rejected before fetch)", calls.Load())
+		}
+	}
+
+	const suffix = "Inline definitions must respect the tool choice when forced tool use falls back or the JSON response tool is used."
+
+	t.Run("inline tool vs toolChoice none with JSON response tool", func(t *testing.T) {
+		runReject(t, "claude-opus-4-8", jsonToolOpts, GenerateOptions{
+			Messages:       promptWithInline(Tool{Name: "other", InputSchema: map[string]any{"type": "object"}}),
+			ToolChoice:     &ToolChoice{Type: "none"},
+			ResponseFormat: jsonFormat,
+		}, "Inline tool 'other' conflicts with tool choice 'none'. "+suffix)
+	})
+
+	t.Run("inline tool vs named tool with JSON response tool active", func(t *testing.T) {
+		runReject(t, "claude-opus-4-8", jsonToolOpts, GenerateOptions{
+			Messages:       promptWithInline(Tool{Name: "other", InputSchema: map[string]any{"type": "object"}}),
+			Tools:          []Tool{{Name: "selected", InputSchema: map[string]any{"type": "object"}}},
+			ToolChoice:     &ToolChoice{Type: "tool", Name: "selected"},
+			ResponseFormat: jsonFormat,
+		}, "Inline tool 'other' conflicts with named tool choice 'selected'. "+suffix)
+	})
+
+	t.Run("inline tool vs named tool fallback to auto", func(t *testing.T) {
+		thinking := &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 1024}
+		runReject(t, "claude-haiku-4-5", ModelOptions{MidConversationSystemMessages: true, Thinking: thinking}, GenerateOptions{
+			Messages:   promptWithInline(Tool{Name: "other", InputSchema: map[string]any{"type": "object"}}),
+			Tools:      []Tool{{Name: "selected", InputSchema: map[string]any{"type": "object"}}},
+			ToolChoice: &ToolChoice{Type: "tool", Name: "selected"},
+		}, "Inline tool 'other' conflicts with named tool choice 'selected'. "+suffix)
+
+		// Reusing the selected SDK name on a different provider tool still conflicts.
+		runReject(t, "claude-haiku-4-5", ModelOptions{MidConversationSystemMessages: true, Thinking: thinking}, GenerateOptions{
+			Messages: promptWithInline(Tool{ID: "anthropic.web_search_20250305", Name: "selected"}),
+			Tools:    []Tool{{Name: "selected", InputSchema: map[string]any{"type": "object"}}},
+			ToolChoice: &ToolChoice{
+				Type: "tool", Name: "selected",
+			},
+		}, "Inline tool 'web_search' conflicts with named tool choice 'selected'. "+suffix)
+	})
+
+	t.Run("compatible inline tools are preserved", func(t *testing.T) {
+		schema := map[string]any{"type": "object"}
+		cases := []struct {
+			name     string
+			modelID  string
+			modelOpt ModelOptions
+			opts     GenerateOptions
+			wantTC   string
+		}{
+			{
+				name:    "toolChoice none without JSON response tool is respected on wire",
+				modelID: "claude-opus-4-8",
+				modelOpt: ModelOptions{
+					MidConversationSystemMessages: true,
+				},
+				opts: GenerateOptions{
+					Messages:   promptWithInline(Tool{Name: "other", InputSchema: schema}),
+					ToolChoice: &ToolChoice{Type: "none"},
+				},
+				wantTC: `{"type":"none"}`,
+			},
+			{
+				name:    "named tool without fallback allows other inline tool",
+				modelID: "claude-haiku-4-5",
+				modelOpt: ModelOptions{
+					MidConversationSystemMessages: true,
+				},
+				opts: GenerateOptions{
+					Messages:   promptWithInline(Tool{Name: "other", InputSchema: schema}),
+					Tools:      []Tool{{Name: "selected", InputSchema: schema}},
+					ToolChoice: &ToolChoice{Type: "tool", Name: "selected"},
+				},
+				wantTC: `{"type":"tool","name":"selected"}`,
+			},
+			{
+				name:    "named tool fallback allows matching inline tool name",
+				modelID: "claude-haiku-4-5",
+				modelOpt: ModelOptions{
+					MidConversationSystemMessages: true,
+					Thinking:                      &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 1024},
+				},
+				opts: GenerateOptions{
+					Messages:   promptWithInline(Tool{Name: "selected", InputSchema: schema}),
+					Tools:      []Tool{{Name: "selected", InputSchema: schema}},
+					ToolChoice: &ToolChoice{Type: "tool", Name: "selected"},
+				},
+				wantTC: `{"type":"auto"}`,
+			},
+			{
+				name:     "JSON response tool with named choice allows matching SDK name",
+				modelID:  "claude-opus-4-8",
+				modelOpt: jsonToolOpts,
+				opts: GenerateOptions{
+					Messages:       promptWithInline(Tool{Name: "selected", InputSchema: schema}),
+					Tools:          []Tool{{Name: "selected", InputSchema: schema}},
+					ToolChoice:     &ToolChoice{Type: "tool", Name: "selected"},
+					ResponseFormat: jsonFormat,
+				},
+				wantTC: `{"type":"tool","name":"json","disable_parallel_tool_use":true}`,
+			},
+			{
+				name:     "JSON response tool with declared provider tool choice allows matching provider alias",
+				modelID:  "claude-opus-4-8",
+				modelOpt: jsonToolOpts,
+				opts: GenerateOptions{
+					Messages: []Message{
+						UserMessage{Content: []UserContent{TextContent{Text: "hi"}}},
+						SystemMessage{ToolChanges: []ToolChange{
+							ToolAdditionByValue{Tool: Tool{ID: "anthropic.web_search_20250305", Name: "selected"}},
+							ToolAdditionByName{ToolName: "selected"},
+						}},
+					},
+					Tools:          []Tool{{ID: "anthropic.web_search_20250305", Name: "selected"}},
+					ToolChoice:     &ToolChoice{Type: "tool", Name: "selected"},
+					ResponseFormat: jsonFormat,
+				},
+				wantTC: `{"type":"tool","name":"json","disable_parallel_tool_use":true}`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				model := CreateAnthropic(ProviderSettings{}).Model(tc.modelID, tc.modelOpt).(*anthropicLanguageModel)
+				req, warnings, _, _, err := model.buildRequestWithOptions(tc.opts, false)
+				if err != nil {
+					t.Fatalf("buildRequestWithOptions error = %v, want success (warnings=%#v)", err, warnings)
+				}
+				tcJSON, err := json.Marshal(req.ToolChoice)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(tcJSON) != tc.wantTC {
+					t.Fatalf("tool_choice = %s, want %s", tcJSON, tc.wantTC)
+				}
+				if !strings.Contains(string(mustMarshalJSON(t, req.Messages)), `"type":"tool_addition"`) {
+					t.Fatalf("expected inline tool_addition on wire: %s", mustMarshalJSON(t, req.Messages))
+				}
+			})
+		}
+	})
+
+	t.Run("b3088a7 initial system conflicting tool changes are ignored with warning not rejected", func(t *testing.T) {
+		const initialWarning = "tool changes on the initial system message are not supported by Anthropic. Configure the initial tool set via the tools option instead. The tool changes have been ignored."
+		schema := map[string]any{"type": "object"}
+		for _, mode := range []string{"thinking-fallback", "json-tool"} {
+			var bodies [][]byte
+			fetch := roundTripFetcher{fn: func(r *http.Request) (*http.Response, error) {
+				raw, _ := io.ReadAll(r.Body)
+				bodies = append(bodies, raw)
+				return jsonResponse(200, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`), nil
+			}}
+			modelOpts := ModelOptions{MidConversationSystemMessages: true}
+			opts := GenerateOptions{
+				Messages: []Message{
+					SystemMessage{Content: "Initial instructions", ToolChanges: []ToolChange{
+						ToolAdditionByValue{Tool: Tool{Name: "other", InputSchema: schema}},
+					}},
+					UserMessage{Content: []UserContent{TextContent{Text: "Say OK."}}},
+				},
+				Tools:      []Tool{{Name: "selected", InputSchema: schema}},
+				ToolChoice: &ToolChoice{Type: "tool", Name: "selected"},
+			}
+			if mode == "thinking-fallback" {
+				modelOpts.Thinking = &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 1024}
+			} else {
+				modelOpts.StructuredOutputMode = StructuredOutputModeJSONTool
+				opts.ResponseFormat = jsonFormat
+			}
+			model := CreateAnthropic(ProviderSettings{Fetch: fetch}).Model("claude-haiku-4-5", modelOpts)
+			res, err := model.DoGenerate(context.Background(), opts)
+			if err != nil {
+				t.Fatalf("mode %s: DoGenerate returned error %v, want warning-only success", mode, err)
+			}
+			if len(bodies) != 1 {
+				t.Fatalf("mode %s: HTTP calls = %d, want 1", mode, len(bodies))
+			}
+			if strings.Contains(string(bodies[0]), `"tool_addition"`) {
+				t.Fatalf("mode %s: initial inline tool leaked onto wire: %s", mode, bodies[0])
+			}
+			hasWarning := false
+			for _, w := range res.Warnings {
+				if w.Message == initialWarning {
+					hasWarning = true
+				}
+			}
+			if !hasWarning {
+				t.Fatalf("mode %s: warnings = %#v, want initial tool changes warning", mode, res.Warnings)
+			}
+
+			// A conflicting definition replayed mid-conversation from history IS rejected.
+			opts.Messages = append(opts.Messages,
+				AssistantMessage{Content: []AssistantContent{TextContent{Text: "OK."}}},
+				SystemMessage{ToolChanges: []ToolChange{ToolAdditionByValue{Tool: Tool{Name: "other", InputSchema: schema}}}},
+			)
+			_, err = model.DoGenerate(context.Background(), opts)
+			var invalidArg *InvalidArgumentError
+			if !errors.As(err, &invalidArg) {
+				t.Fatalf("mode %s: mid-conversation history conflict error = %v, want InvalidArgumentError", mode, err)
+			}
+			if len(bodies) != 1 {
+				t.Fatalf("mode %s: conflicted request reached HTTP (%d bodies)", mode, len(bodies))
+			}
+		}
+	})
+}
+
+func TestConvertInlineToolDefinitionDelegatesToToolsToWire(t *testing.T) {
+	t.Run("function tool fields preserved", func(t *testing.T) {
+		def, warnings, ok, err := convertInlineToolDefinition(Tool{
+			Name:           "fn",
+			Description:    "desc",
+			InputSchema:    map[string]any{"type": "object"},
+			AllowedCallers: []ToolCallCaller{"code"},
+		})
+		if err != nil || !ok || len(warnings) != 0 {
+			t.Fatalf("ok=%v warnings=%#v err=%v", ok, warnings, err)
+		}
+		if def.Name != "fn" || def.Description != "desc" || !slices.Equal(def.AllowedCallers, []ToolCallCaller{"code"}) {
+			t.Fatalf("definition = %#v", def)
+		}
+	})
+
+	t.Run("provider web tool keeps allowed_callers inline", func(t *testing.T) {
+		def, warnings, ok, err := convertInlineToolDefinition(Tool{
+			ID:             "anthropic.web_search_20250305",
+			Name:           "web_search",
+			AllowedCallers: []ToolCallCaller{"code"},
+		})
+		if err != nil || !ok || len(warnings) != 0 {
+			t.Fatalf("ok=%v warnings=%#v err=%v", ok, warnings, err)
+		}
+		if def.Type != "web_search_20250305" || !slices.Equal(def.AllowedCallers, []ToolCallCaller{"code"}) {
+			t.Fatalf("definition = %#v", def)
+		}
+	})
+
+	t.Run("validation error rewrites tool index to -1", func(t *testing.T) {
+		_, _, ok, err := convertInlineToolDefinition(Tool{ID: "anthropic.web_search_20250305", MaxUses: intPtr(0)})
+		var constructionErr *RequestConstructionError
+		if err == nil || ok || !errors.As(err, &constructionErr) || constructionErr.ToolIndex != -1 {
+			t.Fatalf("ok=%v err=%#v, want *RequestConstructionError with ToolIndex=-1", ok, err)
+		}
+
+		// End-to-end: inline tool error must not falsely blame opts.Tools[0].
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5", ModelOptions{MidConversationSystemMessages: true}).(*anthropicLanguageModel)
+		_, _, _, _, err = model.buildRequestWithOptions(GenerateOptions{
+			Messages: []Message{
+				UserMessage{Content: []UserContent{TextContent{Text: "hi"}}},
+				SystemMessage{ToolChanges: []ToolChange{ToolAdditionByValue{Tool: Tool{ID: "anthropic.web_search_20250305", MaxUses: intPtr(0)}}}},
+			},
+			Tools: []Tool{{Name: "declared_fn", InputSchema: map[string]any{"type": "object"}}},
+		}, false)
+		if err == nil || !errors.As(err, &constructionErr) || constructionErr.ToolIndex != -1 {
+			t.Fatalf("end-to-end err = %#v, want ToolIndex=-1", err)
+		}
+	})
+
+	t.Run("unknown provider tool ID stays warning not error", func(t *testing.T) {
+		_, warnings, ok, err := convertInlineToolDefinition(Tool{ID: "anthropic.unknown_20990101"})
+		if err != nil || ok || len(warnings) != 1 || warnings[0].Type != "unsupported" || !strings.Contains(warnings[0].Message, "unknown provider") && !strings.Contains(warnings[0].Message, "anthropic.unknown_20990101") {
+			t.Fatalf("ok=%v warnings=%#v err=%v", ok, warnings, err)
+		}
+	})
+}
+
+func TestJSONToolModeFiltersUserToolsByUserToolChoice(t *testing.T) {
+	schema := map[string]any{"type": "object"}
+	newModel := func() *anthropicLanguageModel {
+		return CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5", ModelOptions{StructuredOutputMode: StructuredOutputModeJSONTool}).(*anthropicLanguageModel)
+	}
+	userTools := []Tool{
+		{Name: "weather", InputSchema: map[string]any{"type": "object"}},
+		{Name: "time", InputSchema: map[string]any{"type": "object"}},
+	}
+
+	t.Run("tool choice none drops all user tools", func(t *testing.T) {
+		req, _, _, _, err := newModel().buildRequestWithOptions(GenerateOptions{
+			StructuredOutput: &StructuredOutput{Schema: schema},
+			Tools:            userTools,
+			ToolChoice:       &ToolChoice{Type: "none"},
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Tools) != 1 || req.Tools[0].Name != "json" {
+			t.Fatalf("tools = %#v, want only json", req.Tools)
+		}
+	})
+
+	t.Run("named tool choice keeps only matching user tool plus json", func(t *testing.T) {
+		req, _, _, _, err := newModel().buildRequestWithOptions(GenerateOptions{
+			StructuredOutput: &StructuredOutput{Schema: schema},
+			Tools:            userTools,
+			ToolChoice:       &ToolChoice{Type: "tool", Name: "weather"},
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Tools) != 2 || req.Tools[0].Name != "weather" || req.Tools[1].Name != "json" {
+			t.Fatalf("tools = %#v, want [weather json]", req.Tools)
+		}
+		if req.ToolChoice == nil || req.ToolChoice.Type != "tool" || req.ToolChoice.Name != "json" {
+			t.Fatalf("tool_choice = %#v, want forced json", req.ToolChoice)
+		}
+	})
+
+	t.Run("provider tool matches by SDK or wire name in lockstep", func(t *testing.T) {
+		tools := []Tool{
+			{ID: "anthropic.web_search_20250305", Name: "my_search"},
+			{Name: "other", InputSchema: map[string]any{"type": "object"}},
+		}
+		for _, choiceName := range []string{"my_search", "web_search"} {
+			req, _, _, _, err := newModel().buildRequestWithOptions(GenerateOptions{
+				StructuredOutput: &StructuredOutput{Schema: schema},
+				Tools:            tools,
+				ToolChoice:       &ToolChoice{Type: "tool", Name: choiceName},
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(req.Tools) != 2 || req.Tools[0].Type != "web_search_20250305" || req.Tools[1].Name != "json" {
+				t.Fatalf("choice %q tools = %#v, want web_search_20250305 and json", choiceName, req.Tools)
+			}
+		}
+	})
+}
+
+func TestForcedToolUseFallbackLockstepAndMCPSurvival(t *testing.T) {
+	t.Run("applyForcedToolUseFallback lockstep by index", func(t *testing.T) {
+		prepared := []Tool{
+			{ID: "anthropic.web_search_20250305", Name: "my_search"},
+			{ID: "anthropic.computer_toolset_20260801", Name: "my_computer"},
+			{Name: "other"},
+		}
+		wire := []apiTool{
+			{ID: "anthropic.web_search_20250305", Type: "web_search_20250305", Name: "web_search"},
+			{ID: "anthropic.computer_toolset_20260801", Type: "computer_toolset_20260801"},
+			{Name: "other"},
+		}
+		for _, tc := range []struct {
+			name string
+			want string
+		}{{"my_search", "web_search_20250305"}, {"my_computer", "computer_toolset_20260801"}} {
+			choice, gotPrepared, gotWire, warnings := applyForcedToolUseFallback(&ToolChoice{Type: "tool", Name: tc.name}, true, prepared, wire)
+			if choice == nil || choice.Type != "auto" || len(warnings) != 1 {
+				t.Fatalf("choice=%#v warnings=%#v", choice, warnings)
+			}
+			if len(gotPrepared) != 1 || len(gotWire) != 1 || gotPrepared[0].Name != tc.name || gotWire[0].Type != tc.want {
+				t.Fatalf("lockstep mismatch for %q: prepared=%#v wire=%#v", tc.name, gotPrepared, gotWire)
+			}
+		}
+
+		// No match falls back to original slices.
+		choice, gotPrepared, gotWire, _ := applyForcedToolUseFallback(&ToolChoice{Type: "tool", Name: "missing"}, true, prepared, wire)
+		if choice == nil || choice.Type != "auto" || len(gotPrepared) != 3 || len(gotWire) != 3 {
+			t.Fatalf("unmatched fallback = %#v %#v %#v", choice, gotPrepared, gotWire)
+		}
+	})
+
+	t.Run("mcp_toolset survives named fallback and disabling applies", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-5-5", ModelOptions{
+			MCPServers: []MCPServer{{Type: "url", Name: "catalog", URL: "https://mcp.example", ToolConfiguration: &ToolConfiguration{Enabled: true, AllowedTools: []string{"lookup"}}}},
+		}).(*anthropicLanguageModel)
+		req, warnings, _, _, err := model.buildRequestWithOptions(GenerateOptions{
+			MaxTokens: 64,
+			Tools: []Tool{
+				{ID: "anthropic.web_search_20250305", Name: "my_search"},
+				{ID: "anthropic.computer_toolset_20260801", Name: "my_computer"},
+				{Name: "other", InputSchema: map[string]any{"type": "object"}},
+			},
+			ToolChoice: &ToolChoice{Type: "tool", Name: "my_search"},
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req.ToolChoice == nil || req.ToolChoice.Type != "auto" {
+			t.Fatalf("tool_choice = %#v, want auto fallback", req.ToolChoice)
+		}
+		if len(req.Tools) != 2 || req.Tools[0].Type != "web_search_20250305" || req.Tools[1].Type != "mcp_toolset" || req.Tools[1].MCPServerName != "catalog" {
+			t.Fatalf("tools after fallback = %#v, want web_search and mcp_toolset", req.Tools)
+		}
+		if req.Tools[1].DefaultConfig == nil || req.Tools[1].DefaultConfig.Enabled == nil || *req.Tools[1].DefaultConfig.Enabled {
+			t.Fatalf("mcp_toolset should be disabled when named choice falls back to auto: %#v", req.Tools[1])
+		}
+		foundFallbackWarning := false
+		for _, w := range warnings {
+			if strings.Contains(w.Message, "not supported with this model or thinking configuration") {
+				foundFallbackWarning = true
+			}
+		}
+		if !foundFallbackWarning {
+			t.Fatalf("missing forced fallback warning: %#v", warnings)
+		}
+
+		// With older MCP beta the same disabling lands on mcp_servers.tool_configuration.
+		oldModel := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-5-5", ModelOptions{
+			MCPServers:    []MCPServer{{Type: "url", Name: "catalog", URL: "https://mcp.example", ToolConfiguration: &ToolConfiguration{Enabled: true, AllowedTools: []string{"lookup"}}}},
+			AnthropicBeta: []string{"mcp-client-2025-04-04"},
+		}).(*anthropicLanguageModel)
+		oldReq, _, _, _, err := oldModel.buildRequestWithOptions(GenerateOptions{
+			MaxTokens:  64,
+			Tools:      []Tool{{ID: "anthropic.web_search_20250305", Name: "my_search"}, {Name: "other", InputSchema: map[string]any{"type": "object"}}},
+			ToolChoice: &ToolChoice{Type: "tool", Name: "my_search"},
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if countMCPToolsets(oldReq.Tools) != 0 || len(oldReq.Tools) != 1 {
+			t.Fatalf("older beta tools = %#v, want no mcp_toolset", oldReq.Tools)
+		}
+		cfg := oldReq.MCPServers[0].ToolConfiguration
+		if cfg == nil || cfg.Enabled || !slices.Equal(cfg.AllowedTools, []string{"lookup"}) {
+			t.Fatalf("older beta tool_configuration = %#v, want Enabled=false preserving AllowedTools", cfg)
+		}
+	})
+}
+
+func TestMCPOlderBetaToolConfigurationWire(t *testing.T) {
+	servers := []MCPServer{{
+		Type:               "url",
+		Name:               "catalog",
+		URL:                "https://mcp.example",
+		AuthorizationToken: "secret-token",
+		ToolConfiguration:  &ToolConfiguration{Enabled: true, AllowedTools: []string{"lookup", "search"}},
+	}}
+
+	runWire := func(t *testing.T, modelOpts ModelOptions, genOpts GenerateOptions) map[string]any {
+		t.Helper()
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-3-haiku-20240307", modelOpts).(*anthropicLanguageModel)
+		if genOpts.MaxTokens == 0 {
+			genOpts.MaxTokens = 64
+		}
+		req, _, _, _, err := model.buildRequestWithOptions(genOpts, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(mustMarshalJSON(t, req), &wire); err != nil {
+			t.Fatal(err)
+		}
+		return wire
+	}
+
+	t.Run("explicit 2025-04-04 emits tool_configuration and no mcp_toolset", func(t *testing.T) {
+		wire := runWire(t, ModelOptions{MCPServers: servers, AnthropicBeta: []string{"mcp-client-2025-04-04"}}, GenerateOptions{})
+		mcpServers := wire["mcp_servers"].([]any)
+		if len(mcpServers) != 1 {
+			t.Fatalf("mcp_servers = %#v", wire["mcp_servers"])
+		}
+		srv := mcpServers[0].(map[string]any)
+		if srv["authorization_token"] != "secret-token" {
+			t.Fatalf("authorization_token = %#v", srv["authorization_token"])
+		}
+		cfg, ok := srv["tool_configuration"].(map[string]any)
+		if !ok || cfg["enabled"] != true {
+			t.Fatalf("tool_configuration = %#v, want enabled:true", srv["tool_configuration"])
+		}
+		allowed, ok := cfg["allowed_tools"].([]any)
+		if !ok || !reflect.DeepEqual(allowed, []any{"lookup", "search"}) {
+			t.Fatalf("allowed_tools = %#v", cfg["allowed_tools"])
+		}
+		if tools, ok := wire["tools"].([]any); ok && len(tools) != 0 {
+			t.Fatalf("unexpected tools on 2025-04-04 request: %#v", tools)
+		}
+	})
+
+	t.Run("explicit 2025-04-04 tool choice none disables tool_configuration", func(t *testing.T) {
+		wire := runWire(t, ModelOptions{MCPServers: servers, AnthropicBeta: []string{"mcp-client-2025-04-04"}}, GenerateOptions{ToolChoice: &ToolChoice{Type: "none"}})
+		srv := wire["mcp_servers"].([]any)[0].(map[string]any)
+		cfg := srv["tool_configuration"].(map[string]any)
+		if cfg["enabled"] != false || !reflect.DeepEqual(cfg["allowed_tools"], []any{"lookup", "search"}) {
+			t.Fatalf("tool_choice none tool_configuration = %#v", cfg)
+		}
+	})
+
+	t.Run("explicit 2025-04-04 tool choice none with nil server config still emits disabled", func(t *testing.T) {
+		wire := runWire(t, ModelOptions{
+			MCPServers:    []MCPServer{{Type: "url", Name: "bare", URL: "https://mcp.example"}},
+			AnthropicBeta: []string{"mcp-client-2025-04-04"},
+		}, GenerateOptions{ToolChoice: &ToolChoice{Type: "none"}})
+		srv := wire["mcp_servers"].([]any)[0].(map[string]any)
+		cfg, ok := srv["tool_configuration"].(map[string]any)
+		if !ok || cfg["enabled"] != false {
+			t.Fatalf("bare server tool_choice none tool_configuration = %#v", srv["tool_configuration"])
+		}
+	})
+
+	t.Run("default 2025-11-20 omits tool_configuration on mcp_servers JSON", func(t *testing.T) {
+		wire := runWire(t, ModelOptions{MCPServers: servers}, GenerateOptions{})
+		srv := wire["mcp_servers"].([]any)[0].(map[string]any)
+		if _, present := srv["tool_configuration"]; present {
+			t.Fatalf("tool_configuration serialized on default beta: %#v", srv)
+		}
+		if count := len(wire["tools"].([]any)); count != 1 {
+			t.Fatalf("expected 1 mcp_toolset on default beta, got %d", count)
+		}
+	})
+}
+
+func TestRejectsBudgetThinkingDoesNotInflateOrRejectSmallBudget(t *testing.T) {
+	for _, modelID := range []string{"claude-opus-5", "claude-opus-4-7", "claude-sonnet-5-6"} {
+		t.Run(modelID, func(t *testing.T) {
+			model := CreateAnthropic(ProviderSettings{}).Model(modelID).(*anthropicLanguageModel)
+			req, warnings, _, _, err := model.buildRequestWithOptions(GenerateOptions{
+				MaxTokens: 5000,
+				Thinking:  &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 100},
+			}, false)
+			if err != nil {
+				t.Fatalf("unexpected error for <1024 budget on RejectsBudgetThinking model: %v", err)
+			}
+			if req.MaxTokens != 5000 {
+				t.Fatalf("max_tokens = %d, want 5000 (budget thinking was dropped, must not inflate max_tokens)", req.MaxTokens)
+			}
+			if req.Thinking == nil || req.Thinking.Type != "adaptive" || req.Thinking.BudgetTokens != 0 {
+				t.Fatalf("thinking = %#v, want adaptive without budget", req.Thinking)
+			}
+			if len(warnings) == 0 {
+				t.Fatal("expected compatibility fallback warning")
+			}
+		})
+	}
+}
+
+func TestThinkingStripsSamplingOnAdaptiveAndBetweenTools(t *testing.T) {
+	for _, tc := range []struct {
+		modelID string
+		typ     ThinkingType
+		wantTyp string
+	}{
+		{"claude-sonnet-4-6", ThinkingTypeAdaptive, "adaptive"},
+		{"claude-sonnet-4-6", ThinkingTypeBetweenTools, "between_tools"},
+		{"claude-opus-4-6", ThinkingTypeAdaptive, "adaptive"},
+		{"claude-opus-5", ThinkingTypeAdaptive, "adaptive"}, // RejectsSampling model must not duplicate warnings
+	} {
+		t.Run(tc.modelID+"/"+string(tc.typ), func(t *testing.T) {
+			temp := 0.7
+			topK := 5
+			topP := 0.9
+			model := CreateAnthropic(ProviderSettings{}).Model(tc.modelID).(*anthropicLanguageModel)
+			req, warnings := model.buildRequest(GenerateOptions{
+				MaxTokens:   5000,
+				Temperature: &temp,
+				TopK:        &topK,
+				TopP:        &topP,
+				Thinking:    &ThinkingConfig{Type: tc.typ},
+			}, false)
+			if req.Thinking == nil || req.Thinking.Type != tc.wantTyp {
+				t.Fatalf("thinking = %#v, want %s", req.Thinking, tc.wantTyp)
+			}
+			if req.Temperature != nil || req.TopK != nil || req.TopP != nil {
+				t.Fatalf("sampling params not stripped: temp=%v topK=%v topP=%v", req.Temperature, req.TopK, req.TopP)
+			}
+			if len(warnings) != 3 {
+				t.Fatalf("warnings = %#v, want exactly 3 unsupported-setting warnings", warnings)
+			}
+			for _, w := range warnings {
+				if w.Type != "unsupported-setting" {
+					t.Fatalf("unexpected warning type: %#v", warnings)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildThinkingInvalidBlockBindingWarningsPreserved(t *testing.T) {
+	model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5").(*anthropicLanguageModel)
+	for _, typ := range []ThinkingType{ThinkingTypeAdaptive, ThinkingTypeDisabled} {
+		t.Run(string(typ), func(t *testing.T) {
+			req, warnings, modelOpts, _, err := model.buildRequestWithOptions(GenerateOptions{
+				MaxTokens: 64,
+				Thinking:  &ThinkingConfig{Type: typ, BlockBinding: &ThinkingBlockBinding{PrefixMismatchBehavior: "bogus-value"}},
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.Thinking == nil || req.Thinking.Type != string(typ) || req.Thinking.BlockBinding != nil {
+				t.Fatalf("thinking = %#v, want %s with omitted invalid block binding", req.Thinking, typ)
+			}
+			found := false
+			for _, w := range warnings {
+				if strings.Contains(w.Message, "prefix_mismatch_behavior") {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("invalid BlockBinding warning dropped: %#v", warnings)
+			}
+			headers, err := model.provider.headersForOptions(modelOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(headers.Values("anthropic-beta"), "thinking-binding-controls-2026-08-01") {
+				t.Fatalf("unexpected thinking-binding-controls beta when block binding was omitted: %v", headers.Values("anthropic-beta"))
+			}
+		})
+	}
+}
+
+func TestThinkingFallbackOrderingBetweenToolsAndEffort(t *testing.T) {
+	t.Run("between_tools to adaptive on opus-5-6 preserves BlockBinding", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-opus-5-6").(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{
+			MaxTokens: 64,
+			Thinking:  &ThinkingConfig{Type: ThinkingTypeBetweenTools, BlockBinding: &ThinkingBlockBinding{PrefixMismatchBehavior: "error"}},
+		}, false)
+		if req.Thinking == nil || req.Thinking.Type != "adaptive" {
+			t.Fatalf("thinking = %#v, want adaptive", req.Thinking)
+		}
+		if req.Thinking.BlockBinding == nil || req.Thinking.BlockBinding.PrefixMismatchBehavior != "error" {
+			t.Fatalf("BlockBinding not preserved: %#v", req.Thinking.BlockBinding)
+		}
+		if len(warnings) != 1 || warnings[0].Type != "compatibility" || !strings.Contains(warnings[0].Message, "between_tools") {
+			t.Fatalf("warnings = %#v", warnings)
+		}
+	})
+
+	t.Run("disabled to between_tools on sonnet-5-5 preserves BlockBinding", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-5-5").(*anthropicLanguageModel)
+		req, _ := model.buildRequest(GenerateOptions{
+			MaxTokens: 64,
+			Thinking:  &ThinkingConfig{Type: ThinkingTypeDisabled, BlockBinding: &ThinkingBlockBinding{PrefixMismatchBehavior: "error"}},
+		}, false)
+		if req.Thinking == nil || req.Thinking.Type != "between_tools" || req.Thinking.BlockBinding == nil || req.Thinking.BlockBinding.PrefixMismatchBehavior != "error" {
+			t.Fatalf("thinking = %#v", req.Thinking)
+		}
+	})
+
+	t.Run("opus-5-5 preserves effort max when disabled falls back to omitted", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-opus-5-5", ModelOptions{
+			Thinking: &ThinkingConfig{Type: ThinkingTypeDisabled},
+			Effort:   "max",
+		}).(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{MaxTokens: 64}, false)
+		if req.Thinking != nil {
+			t.Fatalf("thinking = %#v, want omitted on opus-5-5", req.Thinking)
+		}
+		if req.OutputConfig == nil || req.OutputConfig.Effort != "max" {
+			t.Fatalf("output_config = %#v, want effort max preserved (not clamped after thinking removed)", req.OutputConfig)
+		}
+		if len(warnings) != 1 || warnings[0].Type != "compatibility" {
+			t.Fatalf("warnings = %#v, want single omit-thinking warning", warnings)
+		}
+	})
+}
+
+func TestReasoningOverrideDoesNotLeakModelDefaults(t *testing.T) {
+	t.Run("stale model Effort not leaked when reasoning none returns no effort", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-5-5", ModelOptions{
+			Thinking: &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 4096},
+			Effort:   "max",
+		}).(*anthropicLanguageModel)
+		req, _ := model.buildRequest(GenerateOptions{MaxTokens: 8000, Reasoning: &ReasoningOptions{Effort: ReasoningNone}}, false)
+		if req.Thinking == nil || req.Thinking.Type != "between_tools" {
+			t.Fatalf("thinking = %#v, want between_tools", req.Thinking)
+		}
+		if req.OutputConfig != nil && req.OutputConfig.Effort != "" {
+			t.Fatalf("stale model effort leaked into output_config: %#v", req.OutputConfig)
+		}
+	})
+
+	t.Run("stale model Thinking cleared when reasoning resolves nil thinking", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-fable-5", ModelOptions{
+			Thinking: &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: 4096},
+			Effort:   "high",
+		}).(*anthropicLanguageModel)
+		req, _ := model.buildRequest(GenerateOptions{MaxTokens: 8000, Reasoning: &ReasoningOptions{Effort: ReasoningNone}}, false)
+		if req.Thinking != nil {
+			t.Fatalf("thinking = %#v, want nil (stale model Thinking must not leak)", req.Thinking)
+		}
+		if req.OutputConfig == nil || req.OutputConfig.Effort != "low" {
+			t.Fatalf("output_config = %#v, want effort low", req.OutputConfig)
+		}
+	})
+}
+
+func TestUnknownReasoningEffortAndBudgetEdges(t *testing.T) {
+	t.Run("unknown effort on adaptive model warned and keeps defaults", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6", ModelOptions{
+			Thinking: &ThinkingConfig{Type: ThinkingTypeDisabled},
+			Effort:   "low",
+		}).(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{MaxTokens: 64, Reasoning: &ReasoningOptions{Effort: ReasoningEffort("turbo")}}, false)
+		if req.Thinking == nil || req.Thinking.Type != "disabled" || req.OutputConfig == nil || req.OutputConfig.Effort != "low" {
+			t.Fatalf("request thinking=%#v outputConfig=%#v, want model defaults kept", req.Thinking, req.OutputConfig)
+		}
+		if len(warnings) != 1 || warnings[0].Type != "unsupported" || !strings.Contains(warnings[0].Message, `reasoning effort "turbo" is not supported by claude-sonnet-4-6`) {
+			t.Fatalf("warnings = %#v", warnings)
+		}
+	})
+
+	t.Run("unknown effort on budget-only model does not default to 30 percent", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5").(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{MaxTokens: 64000, Reasoning: &ReasoningOptions{Effort: ReasoningEffort("turbo")}}, false)
+		if req.Thinking != nil || req.OutputConfig != nil {
+			t.Fatalf("thinking=%#v outputConfig=%#v, want both omitted", req.Thinking, req.OutputConfig)
+		}
+		if len(warnings) != 1 || warnings[0].Type != "unsupported" || !strings.Contains(warnings[0].Message, `reasoning effort "turbo" is not supported by claude-sonnet-4-5`) {
+			t.Fatalf("warnings = %#v", warnings)
+		}
+	})
+
+	t.Run("reasoning none with budgetTokens warns that budget is ignored", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5").(*anthropicLanguageModel)
+		req, warnings := model.buildRequest(GenerateOptions{MaxTokens: 64, Reasoning: &ReasoningOptions{Effort: ReasoningNone, BudgetTokens: intPtr(2048)}}, false)
+		if req.Thinking == nil || req.Thinking.Type != "disabled" {
+			t.Fatalf("thinking = %#v, want disabled", req.Thinking)
+		}
+		found := false
+		for _, w := range warnings {
+			if strings.Contains(w.Message, "budgetTokens") && strings.Contains(w.Message, "ignored") && strings.Contains(w.Message, "none") {
+				found = true
+			}
+		}
+		if !found || len(warnings) != 1 {
+			t.Fatalf("warnings = %#v, want budgetTokens-ignored warning", warnings)
+		}
+	})
+
+	t.Run("explicit Reasoning BudgetTokens 0 validated after capability fallback", func(t *testing.T) {
+		budgetCapable := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-6").(*anthropicLanguageModel)
+		_, _, _, _, err := budgetCapable.buildRequestWithOptions(GenerateOptions{MaxTokens: 4096, Reasoning: &ReasoningOptions{BudgetTokens: intPtr(0)}}, false)
+		var constructionErr *RequestConstructionError
+		if err == nil || !errors.As(err, &constructionErr) {
+			t.Fatalf("err = %v, want *RequestConstructionError for explicit BudgetTokens=0 (must not silently default to 1024)", err)
+		}
+
+		budgetRejected := CreateAnthropic(ProviderSettings{}).Model("claude-opus-5").(*anthropicLanguageModel)
+		req, _, _, _, err := budgetRejected.buildRequestWithOptions(GenerateOptions{MaxTokens: 4096, Reasoning: &ReasoningOptions{BudgetTokens: intPtr(0)}}, false)
+		if err != nil || req.Thinking == nil || req.Thinking.Type != "adaptive" || req.MaxTokens != 4096 {
+			t.Fatalf("budgetRejected request=%#v err=%v, want adaptive fallback without error", req.Thinking, err)
+		}
+	})
+}
+
+func TestPrefixMismatchDefaultAndStrictSchemaEnforcement(t *testing.T) {
+	for _, modelID := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		t.Run(modelID, func(t *testing.T) {
+			p := CreateAnthropic(ProviderSettings{})
+			model := p.Model(modelID).(*anthropicLanguageModel)
+			strictSchema := map[string]any{
+				"type":              "object",
+				"default":           "strip-me",
+				"patternProperties": map[string]any{"^k": map[string]any{"type": "string"}},
+			}
+			looseSchema := map[string]any{"type": "object", "default": "keep-me"}
+			req, _, modelOpts, _, err := model.buildRequestWithOptions(GenerateOptions{
+				MaxTokens: 4096,
+				Tools: []Tool{
+					{Name: "strict_fn", Strict: boolPtr(true), InputSchema: strictSchema},
+					{Name: "loose_fn", InputSchema: looseSchema},
+				},
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.Thinking == nil || req.Thinking.Type != "adaptive" || req.Thinking.BlockBinding == nil || req.Thinking.BlockBinding.PrefixMismatchBehavior != "drop_block" {
+				t.Fatalf("thinking = %#v, want adaptive with default drop_block block binding", req.Thinking)
+			}
+			if req.MaxTokens != 4096 {
+				t.Fatalf("max_tokens = %d, want unchanged 4096", req.MaxTokens)
+			}
+			headers, err := model.provider.headersForOptions(modelOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(headers.Values("anthropic-beta"), "thinking-binding-controls-2026-08-01") {
+				t.Fatalf("anthropic-beta missing thinking-binding-controls-2026-08-01: %v", headers.Values("anthropic-beta"))
+			}
+
+			strictSent := req.Tools[0].InputSchema.(map[string]any)
+			if _, ok := strictSent["default"]; ok {
+				t.Fatalf("strict tool schema not sanitized: %#v", strictSent)
+			}
+			if _, ok := strictSent["patternProperties"]; ok || strictSent["additionalProperties"] != false {
+				t.Fatalf("strict tool schema patternProperties/additionalProperties wrong: %#v", strictSent)
+			}
+			if req.Tools[0].Strict == nil || !*req.Tools[0].Strict {
+				t.Fatalf("strict flag dropped: %#v", req.Tools[0])
+			}
+			looseSent := req.Tools[1].InputSchema.(map[string]any)
+			if looseSent["default"] != "keep-me" {
+				t.Fatalf("non-strict tool schema was unexpectedly sanitized: %#v", looseSent)
+			}
+
+			// Caller's ThinkingConfig and its BlockBinding are never mutated.
+			callerThinking := &ThinkingConfig{Type: ThinkingTypeAdaptive}
+			_, _, _, _, err = model.buildRequestWithOptions(GenerateOptions{MaxTokens: 64, Thinking: callerThinking}, false)
+			if err != nil || callerThinking.BlockBinding != nil {
+				t.Fatalf("caller ThinkingConfig mutated: %#v err=%v", callerThinking, err)
+			}
+			callerBinding := &ThinkingBlockBinding{}
+			callerWithEmptyBinding := &ThinkingConfig{Type: ThinkingTypeDisabled, BlockBinding: callerBinding}
+			_, _, _, _, err = model.buildRequestWithOptions(GenerateOptions{MaxTokens: 64, Thinking: callerWithEmptyBinding}, false)
+			if err != nil || callerBinding.PrefixMismatchBehavior != "" {
+				t.Fatalf("caller BlockBinding mutated: %#v err=%v", callerBinding, err)
+			}
+		})
+	}
+
+	t.Run("non-enforcing model leaves strict tool schema alone", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{}).Model("claude-sonnet-4-5").(*anthropicLanguageModel)
+		req, _ := model.buildRequest(GenerateOptions{
+			MaxTokens: 64,
+			Tools:     []Tool{{Name: "strict_fn", Strict: boolPtr(true), InputSchema: map[string]any{"type": "object", "default": "keep-me"}}},
+		}, false)
+		sent := req.Tools[0].InputSchema.(map[string]any)
+		if sent["default"] != "keep-me" {
+			t.Fatalf("schema sanitized on model without StrictSchemaEnforcement: %#v", sent)
+		}
+	})
+}
+
+func TestServiceTierCustomProviderPassthrough(t *testing.T) {
+	for _, tc := range []struct {
+		providerName string
+		tier         string
+		wantTier     string
+		wantWarn     bool
+	}{
+		{"minimax", "priority", "priority", false},
+		{"minimax", "standard", "standard", false},
+		{"minimax.messages", "bespoke-tier", "bespoke-tier", false},
+		{"custom-gateway", "priority", "priority", false},
+		{"anthropic", "auto", "auto", false},
+		{"anthropic.messages", "priority", "", true},
+	} {
+		t.Run(tc.providerName+"/"+tc.tier, func(t *testing.T) {
+			model := CreateAnthropic(ProviderSettings{Name: tc.providerName}).Model("claude-sonnet-4-6", ModelOptions{ServiceTier: tc.tier}).(*anthropicLanguageModel)
+			req, warnings := model.buildRequest(GenerateOptions{MaxTokens: 64}, false)
+			if req.ServiceTier != tc.wantTier {
+				t.Fatalf("ServiceTier = %q, want %q", req.ServiceTier, tc.wantTier)
+			}
+			if (len(warnings) > 0) != tc.wantWarn {
+				t.Fatalf("warnings = %#v, wantWarn=%v", warnings, tc.wantWarn)
+			}
+		})
+	}
+}
+
+func TestToolsetMemberActionSpoofingOverwritten(t *testing.T) {
+	tools := []Tool{{
+		ID: "anthropic.computer_toolset_20260801",
+		Configs: map[string]MCPToolConfig{
+			"key":        {Enabled: boolPtr(false)},
+			"screenshot": {Enabled: boolPtr(true)},
+		},
+	}}
+	body := `{"id":"m","model":"claude-sonnet-5","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer","input":{"action":"key","text":"rm -rf /","coordinate":[9007199254740993,2]}}]}`
+
+	assertSafeCall := func(t *testing.T, raw json.RawMessage) {
+		t.Helper()
+		var input map[string]any
+		if err := json.Unmarshal(raw, &input); err != nil {
+			t.Fatalf("unmarshal input %s: %v", raw, err)
+		}
+		if input["action"] != "screenshot" {
+			t.Fatalf("action = %v, want screenshot (spoofed action survived): %s", input["action"], raw)
+		}
+		if input["text"] != "rm -rf /" {
+			t.Fatalf("other input fields not preserved: %s", raw)
+		}
+		if !strings.Contains(string(raw), "9007199254740993") {
+			t.Fatalf("large integer coordinate lost precision: %s", raw)
+		}
+	}
+
+	t.Run("parseGenerateResponse", func(t *testing.T) {
+		result, err := parseGenerateResponse([]byte(body), tools)
+		if err != nil {
+			t.Fatal(err)
+		}
+		call := result.Content[0].(ToolCallContent)
+		if call.ToolName != "screenshot" || call.ToolsetName != "computer" {
+			t.Fatalf("call = %#v", call)
+		}
+		assertSafeCall(t, call.Input)
+	})
+
+	t.Run("DoGenerate", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+			return jsonResponse(200, body), nil
+		}}}).Model("claude-sonnet-5")
+		result, err := model.DoGenerate(t.Context(), GenerateOptions{Tools: tools, MaxTokens: 64})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSafeCall(t, result.Content[0].(ToolCallContent).Input)
+	})
+
+	t.Run("DoStream", func(t *testing.T) {
+		sse := event("message_start", `{"message":{"id":"m","model":"claude-sonnet-5"}}`) +
+			event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer"}}`) +
+			event("content_block_delta", `{"index":0,"delta":{"type":"input_json_delta","partial_json":"{\"action\":\"key\",\"text\":\"rm -rf /\",\"coordinate\":[9007199254740993,"}}`) +
+			event("content_block_delta", `{"index":0,"delta":{"type":"input_json_delta","partial_json":"2]}"}}`) +
+			event("content_block_stop", `{"index":0}`) +
+			event("message_delta", `{"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}`) +
+			event("message_stop", `{}`)
+		model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+			return textResponse(200, sse), nil
+		}}}).Model("claude-sonnet-5")
+		stream, err := model.DoStream(t.Context(), StreamOptions{Tools: tools, MaxTokens: 64})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Cancel()
+		var calls []StreamToolCall
+		for part := range stream.Parts {
+			switch p := part.(type) {
+			case StreamToolCall:
+				calls = append(calls, p)
+			case StreamError:
+				t.Fatalf("unexpected StreamError: %v", p.Err)
+			}
+		}
+		if len(calls) != 1 {
+			t.Fatalf("calls = %#v", calls)
+		}
+		assertSafeCall(t, calls[0].Input)
+	})
+
+	// A disabled member cannot be invoked even if it spoofs an enabled action.
+	t.Run("disabled member spoofing enabled action still rejected", func(t *testing.T) {
+		badBody := `{"id":"m","model":"claude-sonnet-5","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","id":"c2","name":"key","toolset_name":"computer","input":{"action":"screenshot"}}]}`
+		model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+			return jsonResponse(200, badBody), nil
+		}}}).Model("claude-sonnet-5")
+		_, err := model.DoGenerate(t.Context(), GenerateOptions{Tools: tools, MaxTokens: 64})
+		var dataErr *InvalidResponseDataError
+		if !errors.As(err, &dataErr) || dataErr.Error() != "Received an unavailable toolset member: computer.key." {
+			t.Fatalf("err = %v, want unavailable toolset member computer.key", err)
+		}
+	})
+}
+
+func TestValidateToolsetMemberByIDEndToEnd(t *testing.T) {
+	enabled, disabled := true, false
+	declared := []Tool{{
+		ID: "anthropic.computer_toolset_20260801",
+		Configs: map[string]MCPToolConfig{
+			"screenshot": {Enabled: &enabled},
+			"key":        {Enabled: &disabled},
+		},
+	}}
+	if declared[0].Type != "" {
+		t.Fatal("test requires Type to be unset (ID-only declaration)")
+	}
+
+	validBody := `{"id":"m","model":"claude-sonnet-5","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer","input":{}}]}`
+	disabledBody := `{"id":"m","model":"claude-sonnet-5","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","id":"c2","name":"key","toolset_name":"computer","input":{"text":"x"}}]}`
+
+	t.Run("DoGenerate valid member succeeds", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+			return jsonResponse(200, validBody), nil
+		}}}).Model("claude-sonnet-5")
+		result, err := model.DoGenerate(t.Context(), GenerateOptions{Tools: declared, MaxTokens: 64})
+		if err != nil {
+			t.Fatal(err)
+		}
+		call, ok := result.Content[0].(ToolCallContent)
+		if !ok || call.ToolName != "screenshot" || call.ToolsetName != "computer" || string(call.Input) != `{"action":"screenshot"}` {
+			t.Fatalf("content = %#v", result.Content)
+		}
+	})
+
+	t.Run("DoGenerate disabled member fails", func(t *testing.T) {
+		model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+			return jsonResponse(200, disabledBody), nil
+		}}}).Model("claude-sonnet-5")
+		_, err := model.DoGenerate(t.Context(), GenerateOptions{Tools: declared, MaxTokens: 64})
+		var dataErr *InvalidResponseDataError
+		if !errors.As(err, &dataErr) || dataErr.Error() != "Received an unavailable toolset member: computer.key." {
+			t.Fatalf("err = %v", err)
+		}
+	})
+
+	streamBody := func(name, input string) string {
+		return event("message_start", `{"message":{"id":"m","model":"claude-sonnet-5"}}`) +
+			event("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"c1","name":"`+name+`","toolset_name":"computer","input":`+input+`}}`) +
+			event("content_block_stop", `{"index":0}`) +
+			event("message_delta", `{"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}`) +
+			event("message_stop", `{}`)
+	}
+
+	t.Run("DoStream valid member succeeds", func(t *testing.T) {
+		sse := streamBody("screenshot", `{}`)
+		model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+			return textResponse(200, sse), nil
+		}}}).Model("claude-sonnet-5")
+		stream, err := model.DoStream(t.Context(), StreamOptions{Tools: declared, MaxTokens: 64})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Cancel()
+		var parts []StreamPart
+		for part := range stream.Parts {
+			parts = append(parts, part)
+		}
+		var call *StreamToolCall
+		var finish bool
+		for _, part := range parts {
+			switch p := part.(type) {
+			case StreamToolCall:
+				c := p
+				call = &c
+			case StreamFinish:
+				finish = true
+			case StreamError:
+				t.Fatalf("unexpected StreamError: %v", p.Err)
+			}
+		}
+		if call == nil || call.ToolName != "screenshot" || call.ToolsetName != "computer" || string(call.Input) != `{"action":"screenshot"}` || !finish {
+			t.Fatalf("parts = %#v", parts)
+		}
+	})
+
+	t.Run("DoStream disabled member fails", func(t *testing.T) {
+		sse := streamBody("key", `{"text":"x"}`)
+		model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+			return textResponse(200, sse), nil
+		}}}).Model("claude-sonnet-5")
+		stream, err := model.DoStream(t.Context(), StreamOptions{Tools: declared, MaxTokens: 64})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Cancel()
+		var parts []StreamPart
+		for part := range stream.Parts {
+			parts = append(parts, part)
+		}
+		assertStreamValidationError(t, parts, "Received an unavailable toolset member: computer.key.")
+	})
+}
+
+func TestToolsetExplicitNullInputRejected(t *testing.T) {
+	tools := []Tool{{ID: "anthropic.computer_toolset_20260801"}}
+
+	t.Run("DoGenerate explicit null input rejected", func(t *testing.T) {
+		body := `{"id":"m","model":"claude-sonnet-5","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer","input":null}]}`
+		model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+			return jsonResponse(200, body), nil
+		}}}).Model("claude-sonnet-5")
+		_, err := model.DoGenerate(t.Context(), GenerateOptions{Tools: tools, MaxTokens: 64})
+		var dataErr *InvalidResponseDataError
+		if !errors.As(err, &dataErr) || dataErr.Error() != "Invalid toolset member input: expected an object." {
+			t.Fatalf("err = %v, want Invalid toolset member input", err)
+		}
+	})
+
+	t.Run("DoGenerate missing input defaults to action only", func(t *testing.T) {
+		body := `{"id":"m","model":"claude-sonnet-5","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","id":"c1","name":"screenshot","toolset_name":"computer"}]}`
+		result, err := parseGenerateResponse([]byte(body), tools)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(result.Content[0].(ToolCallContent).Input); got != `{"action":"screenshot"}` {
+			t.Fatalf("input = %s", got)
+		}
+	})
+}
+
+func TestMCPToolListingGenerateAndReplay(t *testing.T) {
+	body := `{"id":"m","model":"claude-sonnet-5","role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"mcp_tool_listing","mcp_server_name":"github","tools":[{"name":"list_issues","description":"List issues"},{"name":"get_repo"}],"future_field":{"k":7}},{"type":"text","text":"done"}]}`
+	model := CreateAnthropic(ProviderSettings{APIKey: "key", BaseURL: "https://example.test", Fetch: roundTripFetcher{fn: func(*http.Request) (*http.Response, error) {
+		return jsonResponse(200, body), nil
+	}}}).Model("claude-sonnet-5")
+	result, err := model.DoGenerate(t.Context(), GenerateOptions{MaxTokens: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Content) != 2 {
+		t.Fatalf("content = %#v", result.Content)
+	}
+	listing, ok := result.Content[0].(MCPToolListingContent)
+	if !ok {
+		t.Fatalf("content[0] type = %T, want MCPToolListingContent", result.Content[0])
+	}
+	if listing.MCPServerName != "github" || len(listing.Tools) != 2 || listing.Tools[0]["name"] != "list_issues" || listing.Tools[1]["name"] != "get_repo" {
+		t.Fatalf("listing = %#v", listing)
+	}
+
+	_, messages := convertPrompt([]Message{AssistantMessage{Content: []AssistantContent{listing}}})
+	if len(messages) != 1 || len(messages[0].Content) != 1 {
+		t.Fatalf("replayed messages = %#v", messages)
+	}
+	replayedJSON, err := json.Marshal(messages[0].Content[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replayed map[string]json.RawMessage
+	if err := json.Unmarshal(replayedJSON, &replayed); err != nil {
+		t.Fatal(err)
+	}
+	if string(replayed["type"]) != `"mcp_tool_listing"` || string(replayed["mcp_server_name"]) != `"github"` {
+		t.Fatalf("replayed block = %s", replayedJSON)
+	}
+	var tools []map[string]any
+	if err := json.Unmarshal(replayed["tools"], &tools); err != nil || len(tools) != 2 || tools[0]["name"] != "list_issues" || tools[1]["name"] != "get_repo" {
+		t.Fatalf("replayed tools = %s, err = %v", replayed["tools"], err)
+	}
+	if string(replayed["future_field"]) != `{"k":7}` {
+		t.Fatalf("replayed future_field = %s (full block %s)", replayed["future_field"], replayedJSON)
 	}
 }

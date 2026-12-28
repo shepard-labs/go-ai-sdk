@@ -101,3 +101,12 @@ func (f *captureFetcher) Do(req *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"id","content":[],"usage":{}}`))}, nil
 }
 func intPtr(value int) *int { return &value }
+
+func mustHeadersForOptions(t *testing.T, p *anthropicProvider, opts ModelOptions) http.Header {
+	t.Helper()
+	headers, err := p.headersForOptions(opts)
+	if err != nil {
+		t.Fatalf("headersForOptions error: %v", err)
+	}
+	return headers
+}

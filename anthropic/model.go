@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -81,7 +83,7 @@ func (m *anthropicLanguageModel) DoGenerate(ctx context.Context, opts GenerateOp
 	if truncated {
 		return nil, &APICallError{Message: "response body exceeded configured limit", Status: resp.StatusCode, Headers: cloneHeader(resp.Header), RequestID: responseRequestID(resp.Header), Body: respBody, Truncated: true, Retryable: false}
 	}
-	result, err := parseGenerateResponse(respBody)
+	result, err := parseGenerateResponse(respBody, requestOptions.RequestTools)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +146,7 @@ func (m *anthropicLanguageModel) DoStream(ctx context.Context, opts StreamOption
 				return
 			}
 		}
-		parseSSEStreamWithMetadata(streamCtx, resp.Body, parsedParts, result.Response, m.provider.maxErrorResponseBytes, streamErrorMetadata{headers: responseHeaders, requestID: responseRequestID})
+		parseSSEStreamWithTools(streamCtx, resp.Body, parsedParts, result.Response, m.provider.maxErrorResponseBytes, streamErrorMetadata{headers: responseHeaders, requestID: responseRequestID}, requestOptions.RequestTools, m.options.IncludePings)
 	}()
 	go func() {
 		defer close(parts)
@@ -205,14 +207,23 @@ type apiMessagesRequest struct {
 	Tools                  []apiTool          `json:"tools,omitempty"`
 	ToolChoice             *ToolChoice        `json:"tool_choice,omitempty"`
 	Container              *Container         `json:"container,omitempty"`
-	MCPServers             []MCPServer        `json:"mcp_servers,omitempty"`
+	MCPServers             []apiMCPServer     `json:"mcp_servers,omitempty"`
 	Speed                  string             `json:"speed,omitempty"`
+	ServiceTier            string             `json:"service_tier,omitempty"`
 	InferenceGeo           string             `json:"inference_geo,omitempty"`
 	ResponseFormat         *ResponseFormat    `json:"response_format,omitempty"`
 	OutputConfig           *OutputConfig      `json:"output_config,omitempty"`
 	Thinking               *apiThinking       `json:"thinking,omitempty"`
 	ContextManagement      *ContextManagement `json:"context_management,omitempty"`
 	DisableParallelToolUse bool               `json:"disable_parallel_tool_use,omitempty"`
+}
+
+type apiMCPServer struct {
+	Type               string             `json:"type,omitempty"`
+	Name               string             `json:"name,omitempty"`
+	URL                string             `json:"url,omitempty"`
+	AuthorizationToken string             `json:"authorization_token,omitempty"`
+	ToolConfiguration  *ToolConfiguration `json:"tool_configuration,omitempty"`
 }
 
 type apiThinking struct {
@@ -308,12 +319,12 @@ func toolsToWire(tools []Tool) ([]apiTool, bool, error) {
 			if err := validateUses(i, tool.ID, tool.MaxUses, tool.MaxContentTokens); err != nil {
 				return nil, false, err
 			}
-			provider = apiTool{Type: strings.TrimPrefix(tool.ID, "anthropic."), Name: "web_fetch", MaxUses: tool.MaxUses, AllowedDomains: tool.AllowedDomains, BlockedDomains: tool.BlockedDomains, Citations: tool.Citations, MaxContentTokens: tool.MaxContentTokens}
+			provider = apiTool{Type: strings.TrimPrefix(tool.ID, "anthropic."), Name: "web_fetch", MaxUses: tool.MaxUses, AllowedDomains: tool.AllowedDomains, BlockedDomains: tool.BlockedDomains, Citations: tool.Citations, MaxContentTokens: tool.MaxContentTokens, AllowedCallers: slices.Clone(tool.AllowedCallers)}
 		case "anthropic.web_fetch_20260318":
 			if err := validateUses(i, tool.ID, tool.MaxUses, tool.MaxContentTokens); err != nil {
 				return nil, false, err
 			}
-			provider = apiTool{Type: strings.TrimPrefix(tool.ID, "anthropic."), Name: "web_fetch", MaxUses: tool.MaxUses, AllowedDomains: tool.AllowedDomains, BlockedDomains: tool.BlockedDomains, Citations: tool.Citations, MaxContentTokens: tool.MaxContentTokens, UseCache: tool.UseCache, ResponseInclusion: tool.ResponseInclusion}
+			provider = apiTool{Type: strings.TrimPrefix(tool.ID, "anthropic."), Name: "web_fetch", MaxUses: tool.MaxUses, AllowedDomains: tool.AllowedDomains, BlockedDomains: tool.BlockedDomains, Citations: tool.Citations, MaxContentTokens: tool.MaxContentTokens, UseCache: tool.UseCache, ResponseInclusion: tool.ResponseInclusion, AllowedCallers: slices.Clone(tool.AllowedCallers)}
 		case "anthropic.web_search_20250305", "anthropic.web_search_20260209":
 			if err := validateUses(i, tool.ID, tool.MaxUses, nil); err != nil {
 				return nil, false, err
@@ -321,7 +332,7 @@ func toolsToWire(tools []Tool) ([]apiTool, bool, error) {
 			if tool.UserLocation != nil && tool.UserLocation.Type != "approximate" {
 				return nil, false, invalidProviderTool(i, tool.ID, "user location type must be approximate")
 			}
-			provider = apiTool{Type: strings.TrimPrefix(tool.ID, "anthropic."), Name: "web_search", MaxUses: tool.MaxUses, AllowedDomains: tool.AllowedDomains, BlockedDomains: tool.BlockedDomains, UserLocation: tool.UserLocation}
+			provider = apiTool{Type: strings.TrimPrefix(tool.ID, "anthropic."), Name: "web_search", MaxUses: tool.MaxUses, AllowedDomains: tool.AllowedDomains, BlockedDomains: tool.BlockedDomains, UserLocation: tool.UserLocation, AllowedCallers: slices.Clone(tool.AllowedCallers)}
 		case "anthropic.web_search_20260318":
 			if err := validateUses(i, tool.ID, tool.MaxUses, nil); err != nil {
 				return nil, false, err
@@ -329,7 +340,7 @@ func toolsToWire(tools []Tool) ([]apiTool, bool, error) {
 			if tool.UserLocation != nil && tool.UserLocation.Type != "approximate" {
 				return nil, false, invalidProviderTool(i, tool.ID, "user location type must be approximate")
 			}
-			provider = apiTool{Type: strings.TrimPrefix(tool.ID, "anthropic."), Name: "web_search", MaxUses: tool.MaxUses, AllowedDomains: tool.AllowedDomains, BlockedDomains: tool.BlockedDomains, UserLocation: tool.UserLocation, ResponseInclusion: tool.ResponseInclusion}
+			provider = apiTool{Type: strings.TrimPrefix(tool.ID, "anthropic."), Name: "web_search", MaxUses: tool.MaxUses, AllowedDomains: tool.AllowedDomains, BlockedDomains: tool.BlockedDomains, UserLocation: tool.UserLocation, ResponseInclusion: tool.ResponseInclusion, AllowedCallers: slices.Clone(tool.AllowedCallers)}
 		case "anthropic.tool_search_regex_20251119":
 			provider.Type, provider.Name = "tool_search_tool_regex_20251119", "tool_search_tool_regex"
 		case "anthropic.tool_search_bm25_20251119":
@@ -355,6 +366,53 @@ func toolsToWire(tools []Tool) ([]apiTool, bool, error) {
 	return wire, replaySafe, nil
 }
 
+// providerToolWireNames maps Anthropic provider tool IDs to the tool names on
+// the wire, mirroring providerToolNames in upstream createToolNameMapping.
+var providerToolWireNames = map[string]string{
+	"anthropic.code_execution_20250522":    "code_execution",
+	"anthropic.code_execution_20250825":    "code_execution",
+	"anthropic.code_execution_20260120":    "code_execution",
+	"anthropic.computer_20251124":          "computer",
+	"anthropic.computer_toolset_20260801":  "computer",
+	"anthropic.text_editor_20250728":       "str_replace_based_edit_tool",
+	"anthropic.bash_20241022":              "bash",
+	"anthropic.bash_20250124":              "bash",
+	"anthropic.memory_20250818":            "memory",
+	"anthropic.web_search_20250305":        "web_search",
+	"anthropic.web_search_20260209":        "web_search",
+	"anthropic.web_search_20260318":        "web_search",
+	"anthropic.web_fetch_20250910":         "web_fetch",
+	"anthropic.web_fetch_20260209":         "web_fetch",
+	"anthropic.web_fetch_20260318":         "web_fetch",
+	"anthropic.tool_search_regex_20251119": "tool_search_tool_regex",
+	"anthropic.tool_search_bm25_20251119":  "tool_search_tool_bm25",
+	"anthropic.advisor_20260301":           "advisor",
+}
+
+// convertInlineToolDefinition converts a tool added by value in a tool change
+// into its wire definition, the same way entries of `tools` are converted.
+// Unknown provider tools are ignored with a warning like upstream prepareTools.
+func convertInlineToolDefinition(tool Tool) (apiTool, []Warning, bool, error) {
+	wire, _, err := toolsToWire([]Tool{tool})
+	if err != nil {
+		if constructionErr, ok := errors.AsType[*RequestConstructionError](err); ok {
+			if constructionErr.Message == "unknown provider tool ID" {
+				return apiTool{}, []Warning{{
+					Type:    "unsupported",
+					Message: fmt.Sprintf("provider-defined tool %s is not supported and cannot be added by value. The tool change has been ignored.", tool.ID),
+				}}, false, nil
+			}
+			// Inline tool definitions do not correspond to opts.Tools[0].
+			constructionErr.ToolIndex = -1
+		}
+		return apiTool{}, nil, false, err
+	}
+	if len(wire) == 0 {
+		return apiTool{}, nil, false, nil
+	}
+	return wire[0], nil, true, nil
+}
+
 func validateUses(index int, id string, maxUses, maxContentTokens *int) error {
 	if maxUses != nil && *maxUses <= 0 {
 		return invalidProviderTool(index, id, "max uses must be positive")
@@ -375,8 +433,12 @@ func (m *anthropicLanguageModel) buildRequest(opts GenerateOptions, stream bool)
 }
 
 func (m *anthropicLanguageModel) buildRequestWithOptions(opts GenerateOptions, stream bool) (apiMessagesRequest, []Warning, ModelOptions, bool, error) {
-	system, messages := convertPrompt(opts.Messages)
+	system, messages, promptToolWarnings, promptToolMeta, promptToolErr := convertPromptWithToolChanges(opts.Messages, m.options.MidConversationSystemMessages, opts.Tools)
 	temperature, warnings := normalizeTemperature(opts.Temperature)
+	warnings = append(warnings, promptToolWarnings...)
+	if promptToolErr != nil {
+		return apiMessagesRequest{}, warnings, ModelOptions{}, false, promptToolErr
+	}
 	warnings = append(warnings, unsupportedWarnings(opts, ModelCapabilitiesForID(m.modelID))...)
 	preparedTools := prepareToolsForRequest(opts.Tools, opts.ToolOptions)
 	wireTools, replaySafe, err := toolsToWire(preparedTools)
@@ -384,15 +446,53 @@ func (m *anthropicLanguageModel) buildRequestWithOptions(opts GenerateOptions, s
 		return apiMessagesRequest{}, warnings, ModelOptions{}, false, err
 	}
 	modelOptions := m.options
+	// Mirrors @ai-sdk/anthropic serviceTier validation: the anthropic tier list
+	// only applies to the anthropic provider namespace; custom gateways (e.g.
+	// minimax, or custom names) pass their own tiers through unchanged.
+	providerName, _, _ := strings.Cut(m.provider.name, ".")
+	serviceTier := modelOptions.ServiceTier
+	if providerName == "anthropic" && serviceTier != "" && serviceTier != "auto" && serviceTier != "standard_only" {
+		warnings = append(warnings, Warning{
+			Type:    "unsupported",
+			Message: fmt.Sprintf("serviceTier %q is not supported by %s. Use \"auto\" or \"standard_only\".", serviceTier, providerName),
+		})
+		serviceTier = ""
+	}
+	if promptUsesFileIDSource(opts.Messages) {
+		modelOptions.AnthropicBeta = append(append([]string(nil), modelOptions.AnthropicBeta...), "files-api-2025-04-14")
+	}
+	explicitMCP, err := explicitMCPBeta(m.provider.headers.Values("anthropic-beta"), modelOptions.AnthropicBeta)
+	if err != nil {
+		return apiMessagesRequest{}, warnings, ModelOptions{}, false, err
+	}
 	if opts.Thinking != nil {
 		modelOptions.Thinking = opts.Thinking
 	}
 	modelOptions.RequestTools = preparedTools
 	toolChoice := normalizeToolChoice(opts.ToolChoice)
+	userToolChoice := toolChoice
 	if toolChoice != nil && toolChoice.DisableParallelToolUse {
 		modelOptions.DisableParallelToolUse = true
 	}
 	capabilities, knownModel := modelCapabilities(m.modelID)
+	if capabilities.StrictSchemaEnforcement {
+		for i := range preparedTools {
+			if preparedTools[i].ID == "" && preparedTools[i].Strict != nil && *preparedTools[i].Strict {
+				wireTools[i].InputSchema = SanitizeSchema(wireTools[i].InputSchema)
+			}
+		}
+	}
+	// Precedence: explicit per-request opts.Thinking wins over opts.Reasoning.
+	// Otherwise per-request Reasoning derives thinking/effort for this call,
+	// overriding model-level thinking defaults just like opts.Thinking does.
+	if opts.Thinking == nil && opts.Reasoning != nil {
+		reasoningThinking, reasoningEffort, ok, reasoningWarnings := resolveReasoningConfig(opts.Reasoning, capabilities, m.modelID)
+		warnings = append(warnings, reasoningWarnings...)
+		if ok {
+			modelOptions.Thinking = reasoningThinking
+			modelOptions.Effort = reasoningEffort
+		}
+	}
 	maxTokens := opts.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = capabilities.MaxOutputTokens
@@ -400,15 +500,36 @@ func (m *anthropicLanguageModel) buildRequestWithOptions(opts GenerateOptions, s
 			warnings = append(warnings, Warning{Type: "compatibility", Message: fmt.Sprintf("The model %q is unknown. The max output tokens have been limited to %d. Set maxTokens explicitly to override this limit.", m.modelID, maxTokens)})
 		}
 	}
-	if modelOptions.Thinking != nil && modelOptions.Thinking.Type == ThinkingTypeEnabled && modelOptions.Thinking.BudgetTokens != 0 && modelOptions.Thinking.BudgetTokens < minimumThinkingBudgetTokens {
-		return apiMessagesRequest{}, warnings, ModelOptions{}, false, &RequestConstructionError{
-			ToolIndex: -1,
-			Message:   fmt.Sprintf("thinking budget must be zero to use the default or at least %d tokens, got %d", minimumThinkingBudgetTokens, modelOptions.Thinking.BudgetTokens),
+	// Apply model thinking capability fallbacks before budget validation,
+	// max_tokens inflation, and wire thinking construction (mirrors upstream
+	// @ai-sdk/anthropic@4.0.129 prepareRequest).
+	var thinkingFallbackWarnings []Warning
+	modelOptions.Thinking, thinkingFallbackWarnings = applyThinkingCapabilityFallbacks(modelOptions.Thinking, capabilities, &modelOptions, m.modelID)
+	warnings = append(warnings, thinkingFallbackWarnings...)
+	if capabilities.DefaultPrefixMismatchBehavior != "" {
+		if modelOptions.Thinking == nil {
+			modelOptions.Thinking = &ThinkingConfig{Type: ThinkingTypeAdaptive, BlockBinding: &ThinkingBlockBinding{PrefixMismatchBehavior: capabilities.DefaultPrefixMismatchBehavior}}
+		} else if modelOptions.Thinking.BlockBinding == nil || modelOptions.Thinking.BlockBinding.PrefixMismatchBehavior == "" {
+			copied := *modelOptions.Thinking
+			copied.BlockBinding = &ThinkingBlockBinding{PrefixMismatchBehavior: capabilities.DefaultPrefixMismatchBehavior}
+			modelOptions.Thinking = &copied
+		}
+	}
+	if modelOptions.Thinking != nil && modelOptions.Thinking.Type == ThinkingTypeEnabled {
+		budgetTooSmall := modelOptions.Thinking.BudgetTokens != 0 && modelOptions.Thinking.BudgetTokens < minimumThinkingBudgetTokens
+		explicitReasoningBudgetTooSmall := opts.Thinking == nil && opts.Reasoning != nil && opts.Reasoning.BudgetTokens != nil && *opts.Reasoning.BudgetTokens < minimumThinkingBudgetTokens
+		if budgetTooSmall || explicitReasoningBudgetTooSmall {
+			budget := modelOptions.Thinking.BudgetTokens
+			if explicitReasoningBudgetTooSmall {
+				budget = *opts.Reasoning.BudgetTokens
+			}
+			return apiMessagesRequest{}, warnings, ModelOptions{}, false, &RequestConstructionError{
+				ToolIndex: -1,
+				Message:   fmt.Sprintf("thinking budget must be zero to use the default or at least %d tokens, got %d", minimumThinkingBudgetTokens, budget),
+			}
 		}
 	}
 	thinking, thinkingWarnings := buildThinking(modelOptions.Thinking, &maxTokens, &temperature, &opts.TopK, &opts.TopP)
-	warnings = append(warnings, thinkingWarnings...)
-	thinking, thinkingWarnings = applyThinkingCapabilityFallbacks(thinking, capabilities, &modelOptions, m.modelID)
 	warnings = append(warnings, thinkingWarnings...)
 	modelOptions.effectiveThinking = thinking
 	if knownModel && thinking != nil && thinking.Type == "enabled" {
@@ -459,36 +580,118 @@ func (m *anthropicLanguageModel) buildRequestWithOptions(opts GenerateOptions, s
 			outputConfig.TaskBudget = &TokenTaskBudget{Type: "tokens", Total: *modelOptions.TaskBudget}
 		}
 	}
-	preparedTools = append(preparedTools, prepareMCPToolsets(modelOptions.MCPServers)...)
-	if len(modelOptions.MCPServers) > 0 {
-		replaySafe = false
+	toolChoiceType := ""
+	if userToolChoice != nil {
+		toolChoiceType = userToolChoice.Type
+	}
+	// Mirrors upstream JSON response tool handling: user tools are restricted
+	// by the caller's tool choice before the forced "json" tool is appended.
+	if len(structuredTools) > 0 && userToolChoice != nil {
+		switch userToolChoice.Type {
+		case "none":
+			preparedTools = nil
+			wireTools = nil
+		case "tool":
+			keptPrepared := make([]Tool, 0, len(preparedTools))
+			keptWire := make([]apiTool, 0, len(wireTools))
+			for i := 0; i < len(preparedTools) && i < len(wireTools); i++ {
+				if preparedTools[i].Name == userToolChoice.Name || wireTools[i].Name == userToolChoice.Name {
+					keptPrepared = append(keptPrepared, preparedTools[i])
+					keptWire = append(keptWire, wireTools[i])
+				}
+			}
+			preparedTools = keptPrepared
+			wireTools = keptWire
+		}
 	}
 	if len(structuredTools) > 0 {
-		preparedTools = append(preparedTools, structuredTools...)
 		structuredWire, _, conversionErr := toolsToWire(structuredTools)
 		if conversionErr != nil {
 			return apiMessagesRequest{}, warnings, ModelOptions{}, false, conversionErr
 		}
+		preparedTools = append(preparedTools, structuredTools...)
 		wireTools = append(wireTools, structuredWire...)
-		modelOptions.RequestTools = preparedTools
-	}
-	for _, toolset := range prepareMCPToolsets(modelOptions.MCPServers) {
-		wireTools = append(wireTools, apiTool{Type: toolset.Type, MCPServerName: toolset.MCPServerName, DefaultConfig: toolset.DefaultConfig, Configs: toolset.Configs})
 	}
 	if structuredChoice != nil {
 		toolChoice = normalizeToolChoice(structuredChoice)
 	}
-	toolChoice, preparedTools, wireTools, forcedUseWarnings := applyForcedToolUseFallback(toolChoice, capabilities, preparedTools, wireTools, m.modelID)
+	// Run forced-tool-use fallback before appending mcp_toolset entries so
+	// named-tool filtering never drops MCP toolsets from the wire.
+	rejectsForcedToolUse := capabilities.RejectsForcedToolUse || (thinking != nil && thinking.Type == string(ThinkingTypeEnabled))
+	toolChoice, preparedTools, wireTools, forcedUseWarnings := applyForcedToolUseFallback(toolChoice, rejectsForcedToolUse, preparedTools, wireTools)
 	warnings = append(warnings, forcedUseWarnings...)
+
+	wireAuto := toolChoice != nil && toolChoice.Type == "auto"
+	forceDisableMCP := (toolChoiceType == "tool" && (wireAuto || len(structuredTools) > 0)) ||
+		(toolChoiceType == "none" && len(structuredTools) > 0)
+
+	mcpBeta := explicitMCP
+	if mcpBeta == "" && len(modelOptions.MCPServers) > 0 {
+		mcpBeta = defaultMCPBeta
+	}
+	mcpToolsetsBeta := mcpBeta != "" && mcpBeta >= mcpToolsetsMinBeta
+	if mcpToolsetsBeta {
+		toolsets := prepareMCPToolsets(modelOptions.MCPServers, toolChoiceType, forceDisableMCP)
+		preparedTools = append(preparedTools, toolsets...)
+		for _, toolset := range toolsets {
+			wireTools = append(wireTools, apiTool{Type: toolset.Type, MCPServerName: toolset.MCPServerName, DefaultConfig: toolset.DefaultConfig, Configs: toolset.Configs})
+		}
+	}
+	if len(modelOptions.MCPServers) > 0 {
+		replaySafe = false
+	}
+	var mcpServers []apiMCPServer
+	if len(modelOptions.MCPServers) > 0 {
+		mcpServers = make([]apiMCPServer, len(modelOptions.MCPServers))
+		for i, server := range modelOptions.MCPServers {
+			mcpServers[i] = apiMCPServer{
+				Type:               server.Type,
+				Name:               server.Name,
+				URL:                server.URL,
+				AuthorizationToken: server.AuthorizationToken,
+			}
+			// With mcp-client-2025-11-20+ tool_configuration is expressed via
+			// mcp_toolset tools; older MCP connector betas carry it on the server.
+			if !mcpToolsetsBeta && mcpBeta != "" {
+				if server.ToolConfiguration != nil {
+					cfg := *server.ToolConfiguration
+					switch {
+					case forceDisableMCP || toolChoiceType == "none":
+						cfg.Enabled = false
+					case !cfg.Enabled && len(cfg.AllowedTools) > 0:
+						cfg.Enabled = true
+					}
+					mcpServers[i].ToolConfiguration = &cfg
+				} else if forceDisableMCP || toolChoiceType == "none" {
+					mcpServers[i].ToolConfiguration = &ToolConfiguration{Enabled: false}
+				}
+			}
+		}
+	}
 	modelOptions.RequestTools = preparedTools
+	if len(promptToolMeta.emittedTools) > 0 {
+		// Inline tool definitions live in messages, not top-level tools, but
+		// provider betas still derive from RequestTools like upstream tool betas.
+		modelOptions.RequestTools = append(append([]Tool(nil), preparedTools...), promptToolMeta.emittedTools...)
+		for _, tool := range promptToolMeta.emittedTools {
+			if tool.ID != "" {
+				replaySafe = false
+				break
+			}
+		}
+	}
+	modelOptions.promptBetas = promptToolMeta.betas
 	if disableParallel {
 		modelOptions.DisableParallelToolUse = true
 	}
-	if modelOptions.DisableParallelToolUse && len(preparedTools) > 0 {
+	if modelOptions.DisableParallelToolUse && (len(preparedTools) > 0 || len(promptToolMeta.emittedTools) > 0) {
 		if toolChoice == nil {
 			toolChoice = &ToolChoice{Type: "auto"}
 		}
 		toolChoice.DisableParallelToolUse = true
+	}
+	if err := checkInlineToolChoiceConflicts(userToolChoice, toolChoice, len(structuredTools) > 0, opts.Tools, promptToolMeta); err != nil {
+		return apiMessagesRequest{}, warnings, ModelOptions{}, false, err
 	}
 	return apiMessagesRequest{
 		Model:                  m.modelID,
@@ -504,8 +707,9 @@ func (m *anthropicLanguageModel) buildRequestWithOptions(opts GenerateOptions, s
 		Tools:                  wireTools,
 		ToolChoice:             toolChoice,
 		Container:              modelOptions.Container,
-		MCPServers:             modelOptions.MCPServers,
+		MCPServers:             mcpServers,
 		Speed:                  modelOptions.Speed,
+		ServiceTier:            serviceTier,
 		InferenceGeo:           modelOptions.InferenceGeo,
 		ResponseFormat:         opts.ResponseFormat,
 		OutputConfig:           outputConfig,
@@ -513,6 +717,64 @@ func (m *anthropicLanguageModel) buildRequestWithOptions(opts GenerateOptions, s
 		ContextManagement:      modelOptions.ContextManagement,
 		DisableParallelToolUse: modelOptions.DisableParallelToolUse,
 	}, warnings, modelOptions, replaySafe, nil
+}
+
+// checkInlineToolChoiceConflicts mirrors @ai-sdk/anthropic ba302a1 + b3088a7:
+// inline definitions emitted in outgoing messages (including replayed history)
+// must not restore tools excluded by a forced-tool-use fallback or the JSON
+// response tool. Tool changes dropped on the initial system message are not in
+// meta.emittedDefinitions and therefore never trigger rejection.
+func checkInlineToolChoiceConflicts(userToolChoice, wireToolChoice *ToolChoice, hasJSONResponseTool bool, declaredTools []Tool, meta promptToolChangeMeta) error {
+	if userToolChoice == nil {
+		return nil
+	}
+	wireAuto := wireToolChoice != nil && wireToolChoice.Type == "auto"
+	if !((userToolChoice.Type == "tool" && (wireAuto || hasJSONResponseTool)) ||
+		(userToolChoice.Type == "none" && hasJSONResponseTool)) {
+		return nil
+	}
+	selectedSdkName := ""
+	if userToolChoice.Type == "tool" {
+		selectedSdkName = userToolChoice.Name
+	}
+	selectedProviderName := selectedSdkName
+	if hasJSONResponseTool && selectedSdkName != "" {
+		selectedIsFunction := false
+		for _, tool := range declaredTools {
+			if tool.Name == selectedSdkName {
+				selectedIsFunction = tool.ID == ""
+				break
+			}
+		}
+		if !selectedIsFunction {
+			if mapped, ok := meta.customToProviderName[selectedSdkName]; ok {
+				selectedProviderName = mapped
+			}
+		}
+	}
+	for _, candidate := range meta.emittedDefinitions {
+		if userToolChoice.Type == "none" ||
+			(hasJSONResponseTool && candidate.sdkName != selectedSdkName) ||
+			candidate.definition.Name == "" ||
+			candidate.definition.Name != selectedProviderName {
+			toolName := candidate.definition.Name
+			if toolName == "" {
+				toolName = candidate.definition.Type
+			}
+			choice := "tool choice 'none'"
+			if userToolChoice.Type == "tool" {
+				choice = fmt.Sprintf("named tool choice '%s'", selectedSdkName)
+			}
+			return &InvalidArgumentError{
+				Argument: "toolChoice",
+				Message: fmt.Sprintf(
+					"Inline tool '%s' conflicts with %s. Inline definitions must respect the tool choice when forced tool use falls back or the JSON response tool is used.",
+					toolName, choice,
+				),
+			}
+		}
+	}
+	return nil
 }
 
 func normalizeToolChoice(choice *ToolChoice) *ToolChoice {
@@ -532,33 +794,35 @@ func normalizeToolChoice(choice *ToolChoice) *ToolChoice {
 }
 
 // applyThinkingCapabilityFallbacks mirrors the rejects*/effort handling in
-// @ai-sdk/anthropic@4.0.79 prepareRequest: models that reject a thinking mode
-// get a warned fallback instead of an API error.
-func applyThinkingCapabilityFallbacks(thinking *apiThinking, capabilities ModelCapabilities, modelOptions *ModelOptions, modelID string) (*apiThinking, []Warning) {
+// @ai-sdk/anthropic@4.0.129 prepareRequest: models that reject a thinking mode
+// get a warned fallback instead of an API error. It runs on ThinkingConfig
+// before budget validation, max_tokens adjustment, and buildThinking.
+func applyThinkingCapabilityFallbacks(thinking *ThinkingConfig, capabilities ModelCapabilities, modelOptions *ModelOptions, modelID string) (*ThinkingConfig, []Warning) {
 	var warnings []Warning
-	// Effort is clamped before thinking-type conversion so a disabled request
-	// with xhigh/max effort still clamps even when disabled itself falls back
-	// to between_tools or is omitted below.
-	if thinking != nil && thinking.Type == "disabled" && capabilities.RejectsThinkingDisabledAboveHighEffort && isHighEffort(modelOptions.Effort) {
-		warnings = append(warnings, Warning{Type: "compatibility", Message: fmt.Sprintf("effort %q is not supported with thinking disabled on model %q; using %q", modelOptions.Effort, modelID, "high")})
-		modelOptions.Effort = "high"
-	}
-	if thinking != nil && thinking.Type == "between_tools" && isHighEffort(modelOptions.Effort) {
-		warnings = append(warnings, Warning{Type: "compatibility", Message: fmt.Sprintf("effort %q is not supported with between_tools thinking on model %q; using %q", modelOptions.Effort, modelID, "high")})
-		modelOptions.Effort = "high"
-	}
-	if thinking != nil && thinking.Type == "disabled" && capabilities.RejectsThinkingDisabled {
-		if capabilities.SupportsBetweenToolsThinking {
+	if capabilities.RejectsThinkingDisabled && thinking != nil {
+		switch {
+		case thinking.Type == ThinkingTypeDisabled && capabilities.SupportsBetweenToolsThinking:
 			warnings = append(warnings, Warning{Type: "compatibility", Message: fmt.Sprintf("thinking type %q is not supported by model %q; falling back to %q", "disabled", modelID, "between_tools")})
-			thinking = &apiThinking{Type: "between_tools", BlockBinding: thinking.BlockBinding}
-		} else {
+			thinking = &ThinkingConfig{Type: ThinkingTypeBetweenTools, BlockBinding: thinking.BlockBinding}
+		case thinking.Type == ThinkingTypeBetweenTools && !capabilities.SupportsBetweenToolsThinking:
+			warnings = append(warnings, Warning{Type: "compatibility", Message: fmt.Sprintf("thinking type %q is not supported by model %q; falling back to %q", "between_tools", modelID, "adaptive")})
+			thinking = &ThinkingConfig{Type: ThinkingTypeAdaptive, BlockBinding: thinking.BlockBinding}
+		case thinking.Type == ThinkingTypeDisabled:
 			warnings = append(warnings, Warning{Type: "compatibility", Message: fmt.Sprintf("thinking type %q is not supported by model %q; omitting thinking configuration", "disabled", modelID)})
 			thinking = nil
 		}
 	}
-	if thinking != nil && thinking.Type == "enabled" && capabilities.RejectsBudgetThinking {
+	if thinking != nil && thinking.Type == ThinkingTypeEnabled && capabilities.RejectsBudgetThinking {
 		warnings = append(warnings, Warning{Type: "compatibility", Message: fmt.Sprintf("thinking type %q (budget-based) is not supported by model %q; falling back to %q", "enabled", modelID, "adaptive")})
-		thinking = &apiThinking{Type: "adaptive", BlockBinding: thinking.BlockBinding}
+		thinking = &ThinkingConfig{Type: ThinkingTypeAdaptive, BlockBinding: thinking.BlockBinding}
+	}
+	if thinking != nil && thinking.Type == ThinkingTypeDisabled && capabilities.RejectsThinkingDisabledAboveHighEffort && isHighEffort(modelOptions.Effort) {
+		warnings = append(warnings, Warning{Type: "compatibility", Message: fmt.Sprintf("effort %q is not supported with thinking disabled on model %q; using %q", modelOptions.Effort, modelID, "high")})
+		modelOptions.Effort = "high"
+	}
+	if thinking != nil && thinking.Type == ThinkingTypeBetweenTools && isHighEffort(modelOptions.Effort) {
+		warnings = append(warnings, Warning{Type: "compatibility", Message: fmt.Sprintf("effort %q is not supported with between_tools thinking on model %q; using %q", modelOptions.Effort, modelID, "high")})
+		modelOptions.Effort = "high"
 	}
 	return thinking, warnings
 }
@@ -567,29 +831,31 @@ func isHighEffort(effort string) bool {
 	return effort == "xhigh" || effort == "max"
 }
 
-// applyForcedToolUseFallback mirrors @ai-sdk/anthropic@4.0.79 prepareRequest:
-// models that reject forced tool use fall back to auto. A named tool choice
-// keeps only that tool on the wire.
-func applyForcedToolUseFallback(toolChoice *ToolChoice, capabilities ModelCapabilities, prepared []Tool, wire []apiTool, modelID string) (*ToolChoice, []Tool, []apiTool, []Warning) {
-	if toolChoice == nil || (toolChoice.Type != "required" && toolChoice.Type != "tool" && toolChoice.Type != "any") || !capabilities.RejectsForcedToolUse {
+// applyForcedToolUseFallback mirrors @ai-sdk/anthropic@4.0.80 prepareTools:
+// models or manual thinking configurations that reject forced tool use fall
+// back to auto. A named tool choice keeps only that tool on the wire.
+func applyForcedToolUseFallback(toolChoice *ToolChoice, rejectsForcedToolUse bool, prepared []Tool, wire []apiTool) (*ToolChoice, []Tool, []apiTool, []Warning) {
+	if toolChoice == nil || (toolChoice.Type != "required" && toolChoice.Type != "tool" && toolChoice.Type != "any") || !rejectsForcedToolUse {
 		return toolChoice, prepared, wire, nil
 	}
-	warning := Warning{Type: "compatibility", Message: fmt.Sprintf("forced tool use (tool_choice %q) is not supported by model %q; falling back to %q", toolChoice.Type, modelID, "auto")}
+	var message string
+	if toolChoice.Type == "tool" {
+		message = fmt.Sprintf("toolChoice %q is not supported with this model or thinking configuration. Only the %q tool is sent with %q tool choice. Instruct the model to use the tool in the prompt and verify that a tool call was made.", toolChoice.Type, toolChoice.Name, "auto")
+	} else {
+		message = fmt.Sprintf("toolChoice %q is not supported with this model or thinking configuration. Using %q instead. Instruct the model to use a tool in the prompt and verify that a tool call was made.", toolChoice.Type, "auto")
+	}
+	warning := Warning{Type: "compatibility", Message: message}
 	fallback := &ToolChoice{Type: "auto", DisableParallelToolUse: toolChoice.DisableParallelToolUse}
 	if toolChoice.Type == "tool" && toolChoice.Name != "" {
 		keptPrepared := make([]Tool, 0, len(prepared))
-		for _, tool := range prepared {
-			if tool.Name == toolChoice.Name {
-				keptPrepared = append(keptPrepared, tool)
-			}
-		}
 		keptWire := make([]apiTool, 0, len(wire))
-		for _, tool := range wire {
-			if tool.Name == toolChoice.Name {
-				keptWire = append(keptWire, tool)
+		for i := 0; i < len(prepared) && i < len(wire); i++ {
+			if prepared[i].Name == toolChoice.Name || wire[i].Name == toolChoice.Name {
+				keptPrepared = append(keptPrepared, prepared[i])
+				keptWire = append(keptWire, wire[i])
 			}
 		}
-		if len(keptPrepared) == 0 {
+		if len(keptWire) == 0 {
 			// Named tool matched nothing: keep the original tool lists so the
 			// request still carries usable tools alongside the warning.
 			return fallback, prepared, wire, []Warning{warning}
@@ -614,6 +880,22 @@ func buildThinking(config *ThinkingConfig, maxTokens *int, temperature **float64
 		}
 	}
 	switch config.Type {
+	case ThinkingTypeEnabled, ThinkingTypeAdaptive, ThinkingTypeBetweenTools:
+		if temperature != nil && *temperature != nil {
+			*temperature = nil
+			warnings = append(warnings, Warning{Type: "unsupported-setting", Message: "temperature is not supported when thinking is enabled"})
+		}
+		if topK != nil && *topK != nil {
+			*topK = nil
+			warnings = append(warnings, Warning{Type: "unsupported-setting", Message: "topK is not supported when thinking is enabled"})
+		}
+		if topP != nil && *topP != nil {
+			*topP = nil
+			warnings = append(warnings, Warning{Type: "unsupported-setting", Message: "topP is not supported when thinking is enabled"})
+		}
+	}
+
+	switch config.Type {
 	case ThinkingTypeEnabled:
 		budget := config.BudgetTokens
 		if budget == 0 {
@@ -621,33 +903,132 @@ func buildThinking(config *ThinkingConfig, maxTokens *int, temperature **float64
 			warnings = append(warnings, Warning{Type: "compatibility", Message: "thinking budget is required when thinking is enabled. using default budget of 1024 tokens."})
 		}
 		*maxTokens += budget
-		if *temperature != nil {
-			*temperature = nil
-			warnings = append(warnings, Warning{Type: "unsupported-setting", Message: "temperature is not supported when thinking is enabled"})
-		}
-		if *topK != nil {
-			*topK = nil
-			warnings = append(warnings, Warning{Type: "unsupported-setting", Message: "topK is not supported when thinking is enabled"})
-		}
-		if *topP != nil {
-			*topP = nil
-			warnings = append(warnings, Warning{Type: "unsupported-setting", Message: "topP is not supported when thinking is enabled"})
-		}
 		return &apiThinking{Type: "enabled", BudgetTokens: budget, BlockBinding: blockBinding}, warnings
 	case ThinkingTypeAdaptive:
-		return &apiThinking{Type: "adaptive", Display: string(config.Display), BlockBinding: blockBinding}, nil
+		return &apiThinking{Type: "adaptive", Display: string(config.Display), BlockBinding: blockBinding}, warnings
 	case ThinkingTypeBetweenTools:
-		return &apiThinking{Type: "between_tools", BlockBinding: blockBinding}, nil
+		return &apiThinking{Type: "between_tools", BlockBinding: blockBinding}, warnings
 	case ThinkingTypeDisabled:
-		return &apiThinking{Type: "disabled", BlockBinding: blockBinding}, nil
+		return &apiThinking{Type: "disabled", BlockBinding: blockBinding}, warnings
 	default:
 		// Binding-only recovery: a block binding without a thinking type
 		// still sends a thinking object carrying block_binding.
 		if blockBinding != nil {
-			return &apiThinking{BlockBinding: blockBinding}, nil
+			return &apiThinking{BlockBinding: blockBinding}, warnings
 		}
-		return nil, nil
+		return nil, warnings
 	}
+}
+
+// reasoningEffortLevels mirrors REASONING_LEVELS in @ai-sdk/provider-utils (ascending).
+var reasoningEffortLevels = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+
+// resolveReasoningConfig mirrors resolveAnthropicReasoningConfig in
+// @ai-sdk/anthropic@4.0.92 (61a315e), adapted to ReasoningOptions. When apply is
+// false the request keeps its existing model-level thinking defaults.
+func resolveReasoningConfig(reasoning *ReasoningOptions, capabilities ModelCapabilities, modelID string) (*ThinkingConfig, string, bool, []Warning) {
+	isCustomEffort := reasoning.Effort != "" && reasoning.Effort != ReasoningProviderDefault
+	if reasoning.Effort == ReasoningNone {
+		var budgetWarnings []Warning
+		if reasoning.BudgetTokens != nil {
+			budgetWarnings = append(budgetWarnings, Warning{Type: "compatibility", Message: fmt.Sprintf("budgetTokens is ignored when reasoning is 'none' on %s.", modelID)})
+		}
+		if capabilities.SupportsBetweenToolsThinking {
+			return &ThinkingConfig{Type: ThinkingTypeBetweenTools}, "", true, append([]Warning{{
+				Type:    "compatibility",
+				Message: fmt.Sprintf("reasoning 'none' is not supported by %s; thinking cannot be disabled. Using 'between_tools' thinking, the lowest thinking setting, instead.", modelID),
+			}}, budgetWarnings...)
+		}
+		if capabilities.RejectsThinkingDisabled {
+			return nil, "low", true, append([]Warning{{
+				Type:    "compatibility",
+				Message: fmt.Sprintf("reasoning 'none' is not supported by %s; it always uses adaptive thinking. Using effort 'low' to minimize thinking instead.", modelID),
+			}}, budgetWarnings...)
+		}
+		return &ThinkingConfig{Type: ThinkingTypeDisabled}, "", true, budgetWarnings
+	}
+	if reasoning.BudgetTokens != nil {
+		return &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: *reasoning.BudgetTokens}, "", true, nil
+	}
+	if !isCustomEffort {
+		return nil, "", false, nil
+	}
+	if capabilities.SupportsAdaptiveThinking {
+		mapped, effortWarnings := mapReasoningToEffort(reasoning.Effort, capabilities.SupportsXhighEffort, modelID)
+		if mapped == "" {
+			return nil, "", false, effortWarnings
+		}
+		return &ThinkingConfig{Type: ThinkingTypeAdaptive, Display: ThinkingDisplaySummarized}, mapped, true, effortWarnings
+	}
+	budget, ok := mapReasoningToProviderBudget(reasoning.Effort, capabilities.MaxOutputTokens)
+	if !ok {
+		return nil, "", false, []Warning{{Type: "unsupported", Message: fmt.Sprintf("reasoning effort %q is not supported by %s", reasoning.Effort, modelID)}}
+	}
+	return &ThinkingConfig{Type: ThinkingTypeEnabled, BudgetTokens: budget}, "", true, nil
+}
+
+// mapReasoningToEffort mirrors mapReasoningToProviderEffort in
+// @ai-sdk/provider-utils: round down to the closest supported effort level, and
+// only round up when no lower level is supported.
+func mapReasoningToEffort(effort ReasoningEffort, supportsXhigh bool, modelID string) (string, []Warning) {
+	supported := []string{"low", "medium", "high"}
+	if supportsXhigh {
+		supported = append(supported, "xhigh")
+	}
+	supported = append(supported, "max")
+
+	requested := string(effort)
+	index := slices.Index(reasoningEffortLevels, requested)
+	if index < 0 {
+		return "", []Warning{{Type: "unsupported", Message: fmt.Sprintf("reasoning effort %q is not supported by %s", requested, modelID)}}
+	}
+	lowerEnd := max(index, 0)
+	upperStart := min(index+1, len(reasoningEffortLevels))
+	candidates := make([]string, 0, len(reasoningEffortLevels)+1)
+	candidates = append(candidates, requested)
+	for i := lowerEnd - 1; i >= 0; i-- {
+		candidates = append(candidates, reasoningEffortLevels[i])
+	}
+	candidates = append(candidates, reasoningEffortLevels[upperStart:]...)
+
+	mapped := ""
+	for _, candidate := range candidates {
+		if slices.Contains(supported, candidate) {
+			mapped = candidate
+			break
+		}
+	}
+	if mapped == "" {
+		return "", []Warning{{Type: "unsupported", Message: fmt.Sprintf("reasoning effort %q is not supported by %s", requested, modelID)}}
+	}
+	if mapped != requested {
+		return mapped, []Warning{{Type: "compatibility", Message: fmt.Sprintf("reasoning %q is not directly supported by this model. mapped to effort %q.", requested, mapped)}}
+	}
+	return mapped, nil
+}
+
+// mapReasoningToProviderBudget mirrors mapReasoningToProviderBudget in
+// @ai-sdk/provider-utils with default budget percentages and a 1024-token floor.
+func mapReasoningToProviderBudget(effort ReasoningEffort, maxOutputTokens int) (int, bool) {
+	percentage := 0.0
+	switch effort {
+	case ReasoningMinimal:
+		percentage = 0.02
+	case ReasoningLow:
+		percentage = 0.1
+	case ReasoningMedium:
+		percentage = 0.3
+	case ReasoningHigh:
+		percentage = 0.6
+	case ReasoningXHigh:
+		percentage = 0.9
+	case ReasoningMax:
+		percentage = 0.95
+	default:
+		return 0, false
+	}
+	budget := int(math.Round(float64(maxOutputTokens) * percentage))
+	return min(maxOutputTokens, max(minimumThinkingBudgetTokens, budget)), true
 }
 
 func (m *anthropicLanguageModel) buildStructuredOutput(output *StructuredOutput, responseFormat *ResponseFormat, opts ModelOptions) (*OutputConfig, []Tool, *ToolChoice, bool, []Warning) {
@@ -660,9 +1041,12 @@ func (m *anthropicLanguageModel) buildStructuredOutput(output *StructuredOutput,
 	} else if responseFormat != nil {
 		schema = responseFormat.Schema
 	}
+	// Check representability on the original schema before SanitizeSchema closes
+	// open objects with additionalProperties: false.
+	supportsResponseSchema := schema == nil || supportsNativeStructuredOutputSchema(schema)
 	mode := opts.StructuredOutputMode
 	if mode == "" || mode == StructuredOutputModeAuto {
-		if ModelCapabilitiesForID(m.modelID).StructuredOutput {
+		if ModelCapabilitiesForID(m.modelID).StructuredOutput && supportsResponseSchema {
 			mode = StructuredOutputModeOutputFormat
 		} else {
 			mode = StructuredOutputModeJSONTool
@@ -671,19 +1055,21 @@ func (m *anthropicLanguageModel) buildStructuredOutput(output *StructuredOutput,
 	var warnings []Warning
 	if mode == StructuredOutputModeJSONTool && schema != nil {
 		capabilities := ModelCapabilitiesForID(m.modelID)
-		if capabilities.RejectsForcedToolUse && capabilities.StructuredOutput {
+		if capabilities.RejectsForcedToolUse && capabilities.StructuredOutput && supportsResponseSchema {
 			warnings = append(warnings, Warning{Type: "compatibility", Message: fmt.Sprintf("forced tool use (jsonTool structured output) is not supported by model %q; using output format instead", m.modelID)})
 			mode = StructuredOutputModeOutputFormat
 		}
 	}
-	sanitized := SanitizeSchema(schema)
 	if mode == StructuredOutputModeJSONTool {
-		return nil, []Tool{{Name: "json", Description: "Respond with JSON matching the requested schema.", InputSchema: sanitized}}, &ToolChoice{Type: "required", Name: "json", DisableParallelToolUse: true}, true, warnings
+		// The JSON tool fallback sends the caller's schema as-is; only native
+		// output_config schemas are sanitized for strict structured outputs.
+		return nil, []Tool{{Name: "json", Description: "Respond with JSON matching the requested schema.", InputSchema: schema}}, &ToolChoice{Type: "required", Name: "json", DisableParallelToolUse: true}, true, warnings
 	}
+	sanitized := SanitizeSchema(schema)
 	return &OutputConfig{Format: &ResponseFormat{Type: "json_schema", Schema: sanitized}}, nil, nil, false, warnings
 }
 
-func prepareMCPToolsets(servers []MCPServer) []Tool {
+func prepareMCPToolsets(servers []MCPServer, toolChoiceType string, forceDisabled bool) []Tool {
 	if len(servers) == 0 {
 		return nil
 	}
@@ -693,16 +1079,22 @@ func prepareMCPToolsets(servers []MCPServer) []Tool {
 			continue
 		}
 		toolset := Tool{Type: "mcp_toolset", MCPServerName: server.Name}
-		if server.ToolConfiguration != nil {
-			config := server.ToolConfiguration
-			if len(config.AllowedTools) > 0 {
-				toolset.DefaultConfig = &MCPToolConfig{Enabled: boolPtr(false)}
-				toolset.Configs = make(map[string]MCPToolConfig, len(config.AllowedTools))
-				for _, name := range config.AllowedTools {
-					toolset.Configs[name] = MCPToolConfig{Enabled: boolPtr(true)}
-				}
-			} else if !config.Enabled {
-				toolset.DefaultConfig = &MCPToolConfig{Enabled: boolPtr(false)}
+		config := server.ToolConfiguration
+		var allowed []string
+		if config != nil {
+			allowed = config.AllowedTools
+		}
+		// ToolConfiguration.Enabled is a non-pointer bool, so an unset Enabled
+		// with AllowedTools still acts as an allowlist; an explicit Enabled:false
+		// without allowlist entries, forceDisabled, or toolChoice none disables.
+		disabled := forceDisabled || toolChoiceType == "none" || (config != nil && !config.Enabled && len(allowed) == 0)
+		if disabled || allowed != nil {
+			toolset.DefaultConfig = &MCPToolConfig{Enabled: boolPtr(false)}
+		}
+		if !disabled && len(allowed) > 0 {
+			toolset.Configs = make(map[string]MCPToolConfig, len(allowed))
+			for _, name := range allowed {
+				toolset.Configs[name] = MCPToolConfig{Enabled: boolPtr(true)}
 			}
 		}
 		toolsets = append(toolsets, toolset)
@@ -763,6 +1155,10 @@ func (m *anthropicLanguageModel) execute(ctx context.Context, body []byte, opts 
 	if m.provider.err != nil {
 		return nil, m.provider.err
 	}
+	headers, err := m.provider.headersForOptions(opts)
+	if err != nil {
+		return nil, err
+	}
 	var lastErr error
 	endpoint, err := messagesEndpoint(m.provider.baseURL)
 	if err != nil {
@@ -777,9 +1173,20 @@ func (m *anthropicLanguageModel) execute(ctx context.Context, body []byte, opts 
 		if m.provider.generateID != nil {
 			req.Header.Set("x-request-id", m.provider.generateID())
 		}
-		for k, values := range m.provider.headersForOptions(opts) {
+		for k, values := range headers {
 			for _, v := range values {
 				req.Header.Add(k, v)
+			}
+		}
+		if m.provider.authTokenProvider != nil {
+			token, err := m.provider.authTokenProvider(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("anthropic: resolve auth token: %w", err)
+			}
+			if strings.TrimSpace(token) == "" {
+				req.Header.Del("Authorization")
+			} else {
+				req.Header.Set("Authorization", "Bearer "+token)
 			}
 		}
 		resp, err := m.provider.fetch.Do(req)
@@ -844,6 +1251,8 @@ func isTerminalStreamPart(part StreamPart) bool {
 
 func timeNewTimer(delay time.Duration) *time.Timer { return time.NewTimer(delay) }
 
+// ModelCapabilitiesForID returns the request capabilities for a model ID,
+// mirroring getAnthropicModelCapabilities() in @ai-sdk/anthropic@4.0.129.
 func ModelCapabilitiesForID(modelID string) ModelCapabilities {
 	capabilities, _ := modelCapabilities(modelID)
 	return capabilities
@@ -859,26 +1268,32 @@ func matchesFamily(modelID, family string) bool {
 		strings.HasPrefix(modelID, family+"@")
 }
 
-// Mirrors getModelCapabilities() in @ai-sdk/anthropic@4.0.79. Check order is
-// load-bearing: family names overlap (e.g. "claude-opus-5-5" starts with
-// "claude-opus-5-", "claude-fable-5-1" starts with "claude-fable-5-"), so the
+// Mirrors getAnthropicModelCapabilities() in @ai-sdk/anthropic@4.0.129. Check order is
+// load-bearing: family names overlap (e.g. "claude-opus-5-6" starts with
+// "claude-opus-5-", "claude-fable-5-2" starts with "claude-fable-5-"), so the
 // more specific families must match first.
 func modelCapabilities(modelID string) (ModelCapabilities, bool) {
 	switch {
+	case matchesFamily(modelID, "claude-sonnet-5-6"):
+		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true, RejectsForcedToolUse: true, DefaultPrefixMismatchBehavior: "drop_block", StrictSchemaEnforcement: true}, true
 	case matchesFamily(modelID, "claude-sonnet-5-5"):
 		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true, RejectsForcedToolUse: true, SupportsBetweenToolsThinking: true}, true
+	case matchesFamily(modelID, "claude-opus-5-6"):
+		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true, RejectsForcedToolUse: true, DefaultPrefixMismatchBehavior: "drop_block", StrictSchemaEnforcement: true}, true
 	case matchesFamily(modelID, "claude-opus-5-5"):
 		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true, RejectsForcedToolUse: true}, true
 	case matchesFamily(modelID, "claude-haiku-5-5"):
 		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsBudgetThinking: true}, true
 	case matchesFamily(modelID, "claude-opus-5"):
-		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true}, true
+		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsBudgetThinking: true}, true
+	case matchesFamily(modelID, "claude-fable-5-2"):
+		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true, RejectsForcedToolUse: true}, true
 	case matchesFamily(modelID, "claude-fable-5-1"):
-		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true, RejectsForcedToolUse: true}, true
+		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true, RejectsForcedToolUse: true}, true
 	case matchesFamily(modelID, "claude-fable-5"):
-		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true}, true
+		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsThinkingDisabledAboveHighEffort: true, RejectsThinkingDisabled: true, RejectsBudgetThinking: true}, true
 	case matchesFamily(modelID, "claude-opus-4-8"), matchesFamily(modelID, "claude-opus-4-7"), matchesFamily(modelID, "claude-sonnet-5"):
-		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true}, true
+		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true, RejectsSampling: true, SupportsXhighEffort: true, RejectsBudgetThinking: true}, true
 	case matchesFamily(modelID, "claude-sonnet-4-6"), matchesFamily(modelID, "claude-opus-4-6"):
 		return ModelCapabilities{MaxOutputTokens: 128000, StructuredOutput: true, SupportsAdaptiveThinking: true}, true
 	case matchesFamily(modelID, "claude-sonnet-4-5"), matchesFamily(modelID, "claude-opus-4-5"), matchesFamily(modelID, "claude-haiku-4-5"):
@@ -952,12 +1367,13 @@ type apiUsage struct {
 }
 
 type apiUsageIteration struct {
-	Type                     string `json:"type"`
-	Model                    string `json:"model,omitempty"`
-	InputTokens              uint64 `json:"input_tokens"`
-	OutputTokens             uint64 `json:"output_tokens"`
-	CacheCreationInputTokens uint64 `json:"cache_creation_input_tokens,omitempty"`
-	CacheReadInputTokens     uint64 `json:"cache_read_input_tokens,omitempty"`
+	Type                     string          `json:"type"`
+	Model                    string          `json:"model,omitempty"`
+	InputTokens              uint64          `json:"input_tokens"`
+	OutputTokens             uint64          `json:"output_tokens"`
+	CacheCreationInputTokens uint64          `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadInputTokens     uint64          `json:"cache_read_input_tokens,omitempty"`
+	CacheCreation            json.RawMessage `json:"cache_creation,omitempty"`
 }
 
 func (u *apiUsage) UnmarshalJSON(data []byte) error {
@@ -971,7 +1387,7 @@ func (u *apiUsage) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, &u.Raw)
 }
 
-func parseGenerateResponse(body []byte) (*GenerateResult, error) {
+func parseGenerateResponse(body []byte, tools ...[]Tool) (*GenerateResult, error) {
 	var response apiMessagesResponse
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, err
@@ -998,7 +1414,11 @@ func parseGenerateResponse(body []byte) (*GenerateResult, error) {
 	if response.SafeguardResults != nil {
 		metadata["safeguard_results"] = response.SafeguardResults
 	}
-	content := convertJSONToolCallToText(parseContentBlocks(response.Content))
+	parsed, err := parseContentBlocks(response.Content, firstToolList(tools))
+	if err != nil {
+		return nil, err
+	}
+	content := convertJSONToolCallToText(parsed)
 	return &GenerateResult{
 		Content:          content,
 		FinishReason:     FinishReasonFromStopReason(response.StopReason),
@@ -1073,7 +1493,15 @@ func parseContextManagementEditResponses(edits []apiContextManagementEditRespons
 	return parsed
 }
 
-func parseContentBlocks(blocks []apiContentBlock) []Content {
+func firstToolList(tools [][]Tool) []Tool {
+	if len(tools) == 0 {
+		return nil
+	}
+	return tools[0]
+}
+
+func parseContentBlocks(blocks []apiContentBlock, tools ...[]Tool) ([]Content, error) {
+	toolList := firstToolList(tools)
 	content := make([]Content, 0, len(blocks))
 	skipWebSources := hasWebSearchResults(blocks)
 	for _, block := range blocks {
@@ -1100,23 +1528,42 @@ func parseContentBlocks(blocks []apiContentBlock) []Content {
 			content = append(content, CompactionContent{Text: text, Signature: block.Signature})
 		case "fallback":
 			content = append(content, FallbackContent{FromModel: fallbackModel(block.From), ToModel: fallbackModel(block.To)})
+		case "mcp_tool_listing":
+			content = append(content, MCPToolListingContent{
+				MCPServerName: block.MCPServerName,
+				Tools:         block.Tools,
+				Raw:           block.Raw,
+			})
 		case "source", "web_search_result", "web_fetch_result":
 			content = append(content, SourceContent{SourceType: block.Type, ID: block.ID, URL: block.URL, Title: block.Title, MediaType: block.MediaType, Filename: block.Filename})
 		case "tool_use":
 			if block.ToolsetName != "" {
-				content = append(content, ToolCallContent{Type: "tool-call", ToolCallID: block.ID, ToolName: block.Name, Input: toToolsetMemberInput(block.Name, block.Input), ToolsetName: block.ToolsetName, ProviderExecuted: block.ProviderExecuted, Dynamic: block.Dynamic, Caller: block.Caller, Raw: block.Raw})
+				if err := validateToolsetMember(block.ToolsetName, block.Name, toolList); err != nil {
+					return nil, err
+				}
+				if isExplicitNullRawInput(block.Raw) {
+					return nil, &InvalidResponseDataError{Data: nil, Message: "Invalid toolset member input: expected an object."}
+				}
+				if err := validateToolsetMemberInput(block.Input); err != nil {
+					return nil, err
+				}
+				input := block.Input
+				if rawInput, ok := block.Raw["input"]; ok && len(rawInput) > 0 {
+					input = json.RawMessage(rawInput)
+				}
+				content = append(content, ToolCallContent{Type: "tool-call", ToolCallID: block.ID, ToolName: block.Name, Input: toToolsetMemberInput(block.Name, input), ToolsetName: block.ToolsetName, ProviderExecuted: block.ProviderExecuted, Dynamic: block.Dynamic, Caller: block.Caller, Raw: block.Raw, CacheControl: block.CacheControl})
 				continue
 			}
-			content = append(content, ToolCallContent{Type: "tool-call", ToolCallID: block.ID, ToolName: block.Name, Input: anyToRawJSON(block.Input), ProviderExecuted: block.ProviderExecuted, Dynamic: block.Dynamic, Caller: block.Caller, Raw: block.Raw})
+			content = append(content, ToolCallContent{Type: "tool-call", ToolCallID: block.ID, ToolName: block.Name, Input: anyToRawJSON(block.Input), ProviderExecuted: block.ProviderExecuted, Dynamic: block.Dynamic, Caller: block.Caller, Raw: block.Raw, CacheControl: block.CacheControl})
 		case "server_tool_use":
-			content = append(content, ServerToolUseContent{ID: block.ID, Name: block.Name, Input: anyToRawJSON(block.Input), Dynamic: block.Dynamic, Caller: block.Caller, Raw: block.Raw})
+			content = append(content, ServerToolUseContent{ID: block.ID, Name: block.Name, Input: anyToRawJSON(block.Input), Dynamic: block.Dynamic, Caller: block.Caller, Raw: block.Raw, CacheControl: block.CacheControl})
 		case "mcp_tool_use":
-			content = append(content, MCPToolUseContent{ID: block.ID, Name: block.Name, ServerName: block.ServerName, Input: anyToRawJSON(block.Input), Dynamic: block.Dynamic, Raw: block.Raw})
+			content = append(content, MCPToolUseContent{ID: block.ID, Name: block.Name, ServerName: block.ServerName, Input: anyToRawJSON(block.Input), Dynamic: block.Dynamic, Raw: block.Raw, CacheControl: block.CacheControl})
 		case "mcp_tool_result", "web_fetch_tool_result", "web_search_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "tool_search_tool_result", "advisor_tool_result", "tool_result":
-			content = append(content, ToolResultContent{Type: block.Type, ToolCallID: block.ToolUseID, Result: parseToolResultParts(block.Content), IsError: block.IsError, ProviderExecuted: block.Type != "tool_result" || block.ProviderExecuted, Dynamic: block.Dynamic, ToolsetName: block.ToolsetName, Caller: block.Caller, Raw: block.Raw, RawContent: block.Raw["content"]})
+			content = append(content, ToolResultContent{Type: block.Type, ToolCallID: block.ToolUseID, Result: parseToolResultParts(block.Content), IsError: block.IsError, ProviderExecuted: block.Type != "tool_result" || block.ProviderExecuted, Dynamic: block.Dynamic, ToolsetName: block.ToolsetName, Caller: block.Caller, Raw: block.Raw, RawContent: block.Raw["content"], CacheControl: block.CacheControl})
 		}
 	}
-	return content
+	return content, nil
 }
 
 // isWebSearchResultsBlock reports whether a response block carries web search
@@ -1192,27 +1639,110 @@ func citationToSource(citation Citation) (SourceContent, bool) {
 	}
 }
 
+// computerToolset20260801Members lists the member tools of the computer
+// toolset in the same order as computerToolset_20260801Members in
+// @ai-sdk/anthropic@4.0.129.
+var computerToolset20260801Members = []string{
+	"screenshot",
+	"zoom",
+	"left_click",
+	"right_click",
+	"middle_click",
+	"double_click",
+	"triple_click",
+	"left_click_drag",
+	"mouse_move",
+	"left_mouse_down",
+	"left_mouse_up",
+	"cursor_position",
+	"scroll",
+	"type",
+	"key",
+	"hold_key",
+	"wait",
+}
+
+// validateToolsetMember mirrors validateToolsetMember in
+// @ai-sdk/anthropic@4.0.129: a toolset tool_use block must target the "computer"
+// toolset declared on the request, name a known member, and not be explicitly
+// disabled in that toolset's configs. Members with Enabled nil or true pass,
+// matching the toolset inputSchema's action enum filter
+// (configs?.[member]?.enabled !== false).
+func validateToolsetMember(toolsetName, memberName string, tools []Tool) error {
+	idx := slices.IndexFunc(tools, func(tool Tool) bool {
+		return tool.ID == "anthropic.computer_toolset_20260801" || tool.Type == "computer_toolset_20260801"
+	})
+	disabled := false
+	if idx >= 0 {
+		if config, ok := tools[idx].Configs[memberName]; ok && config.Enabled != nil && !*config.Enabled {
+			disabled = true
+		}
+	}
+	if toolsetName != "computer" || idx < 0 || !slices.Contains(computerToolset20260801Members, memberName) || disabled {
+		return &InvalidResponseDataError{
+			Message: fmt.Sprintf("Received an unavailable toolset member: %s.%s.", toolsetName, memberName),
+			Data:    map[string]any{"toolsetName": toolsetName, "memberName": memberName},
+		}
+	}
+	return nil
+}
+
+// validateToolsetMemberInput enforces the object-input contract of upstream
+// toToolsetMemberInput ("Invalid toolset member input: expected an object.") and
+// the zod object schema of computerToolset_20260801InputSchema. A missing input
+// unmarshals to Go nil (like streaming's empty-input default of {}), so nil is
+// allowed here and produces {"action": <member>}; callers reject explicit JSON
+// null before calling. Any present non-nil input must be a non-null JSON object,
+// never an array, string, number, or boolean.
+func validateToolsetMemberInput(input any) error {
+	if input == nil {
+		return nil
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return &InvalidResponseDataError{Data: input, Message: "Invalid toolset member input: expected an object."}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return &InvalidResponseDataError{Data: input, Message: "Invalid toolset member input: expected an object."}
+	}
+	return nil
+}
+
+func isExplicitNullRawInput(raw map[string]json.RawMessage) bool {
+	rawIn, ok := raw["input"]
+	return ok && bytes.Equal(bytes.TrimSpace(rawIn), []byte("null"))
+}
+
 // toToolsetMemberInput exposes a toolset member call on the toolset tool by
-// injecting the member name as the `action` property of the member input.
-// Object input gains `action` only when absent (a caller-supplied action is
-// kept as-is); non-object input is forwarded unchanged.
+// injecting the member name as the `action` property of the member input,
+// unconditionally overwriting any model-supplied `action` (mirrors upstream
+// `{ ...input, action: memberName }`). Fields are decoded as json.RawMessage so
+// coordinate integers keep exact precision.
 func toToolsetMemberInput(memberName string, input any) json.RawMessage {
 	actionOnly, _ := json.Marshal(map[string]any{"action": memberName})
 	if input == nil {
 		return actionOnly
 	}
-	raw, err := json.Marshal(input)
-	if err != nil {
-		return actionOnly
+	var raw []byte
+	switch value := input.(type) {
+	case json.RawMessage:
+		raw = value
+	case []byte:
+		raw = value
+	default:
+		var err error
+		raw, err = json.Marshal(input)
+		if err != nil {
+			return actionOnly
+		}
 	}
-	var fields map[string]any
+	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		return raw
 	}
-	if _, exists := fields["action"]; exists {
-		return raw
-	}
-	fields["action"] = memberName
+	memberJSON, _ := json.Marshal(memberName)
+	fields["action"] = memberJSON
 	merged, err := json.Marshal(fields)
 	if err != nil {
 		return raw
@@ -1244,11 +1774,11 @@ func parseToolResultParts(value any) []ToolResultPart {
 			parts = append(parts, ToolResultText{Text: block.Text})
 		case "image":
 			if block.Source != nil {
-				parts = append(parts, ToolResultImage{Source: ImageSource{Type: block.Source.Type, MediaType: block.Source.MediaType, Data: block.Source.Data, URL: block.Source.URL}})
+				parts = append(parts, ToolResultImage{Source: ImageSource{Type: block.Source.Type, MediaType: block.Source.MediaType, Data: block.Source.Data, URL: block.Source.URL, FileID: block.Source.FileID}})
 			}
 		case "document":
 			if block.Source != nil {
-				parts = append(parts, ToolResultDocument{Source: DocumentSource{Type: block.Source.Type, MediaType: block.Source.MediaType, Data: block.Source.Data, URL: block.Source.URL}})
+				parts = append(parts, ToolResultDocument{Source: DocumentSource{Type: block.Source.Type, MediaType: block.Source.MediaType, Data: block.Source.Data, URL: block.Source.URL, FileID: block.Source.FileID}})
 			}
 		case "content_reference":
 			parts = append(parts, ToolResultReference{ID: block.ID})
@@ -1261,7 +1791,7 @@ func parseToolResultParts(value any) []ToolResultPart {
 			}
 			source := DocumentSource{}
 			if document.Source != nil {
-				source = DocumentSource{Type: document.Source.Type, MediaType: document.Source.MediaType, Data: document.Source.Data, URL: document.Source.URL}
+				source = DocumentSource{Type: document.Source.Type, MediaType: document.Source.MediaType, Data: document.Source.Data, URL: document.Source.URL, FileID: document.Source.FileID}
 			}
 			parts = append(parts, WebFetchResult{Type: block.Type, URL: block.URL, RetrievedAt: block.RetrievedAt, Content: DocumentContent{Source: source}})
 		case "web_search_error":
@@ -1438,7 +1968,11 @@ type streamErrorMetadata struct {
 	requestID string
 }
 
-func parseSSEStreamWithMetadata(ctx context.Context, reader io.Reader, out chan<- StreamPart, response *StreamResponse, diagnosticLimit int64, metadata streamErrorMetadata) {
+func parseSSEStreamWithMetadata(ctx context.Context, reader io.Reader, out chan<- StreamPart, response *StreamResponse, diagnosticLimit int64, metadata streamErrorMetadata, includePings ...bool) {
+	parseSSEStreamWithTools(ctx, reader, out, response, diagnosticLimit, metadata, nil, includePings...)
+}
+
+func parseSSEStreamWithTools(ctx context.Context, reader io.Reader, out chan<- StreamPart, response *StreamResponse, diagnosticLimit int64, metadata streamErrorMetadata, tools []Tool, includePings ...bool) {
 	if diagnosticLimit <= 0 {
 		diagnosticLimit = defaultMaxResponseBodyBytes
 	}
@@ -1463,7 +1997,7 @@ func parseSSEStreamWithMetadata(ctx context.Context, reader io.Reader, out chan<
 		}
 		rawEvent = append(rawEvent, raw...)
 	}
-	state := streamParserState{blocks: make(map[int]*streamBlockState), finish: StreamFinish{FinishReason: FinishReasonUnknown}}
+	state := streamParserState{blocks: make(map[int]*streamBlockState), finish: StreamFinish{FinishReason: FinishReasonUnknown}, includePings: len(includePings) > 0 && includePings[0], tools: tools}
 	dispatch := func() bool {
 		if eventType == "" && len(data) == 0 {
 			return true
@@ -1485,6 +2019,9 @@ func parseSSEStreamWithMetadata(ctx context.Context, reader io.Reader, out chan<
 			if metadata, ok := part.(StreamResponseMetadata); ok && response != nil {
 				response.ID = metadata.ID
 				response.ModelID = metadata.ModelID
+			}
+			if streamPartHasOutput(part) {
+				state.hasOutput = true
 			}
 			if !sendStreamPart(ctx, out, part) {
 				return false
@@ -1529,17 +2066,61 @@ func parseSSEStreamWithMetadata(ctx context.Context, reader io.Reader, out chan<
 				return
 			}
 			if !state.stopped {
-				sendStreamPart(ctx, out, StreamError{Err: localStreamError("anthropic stream ended before message_stop", rawEvent, rawTruncated, io.ErrUnexpectedEOF, metadata)})
+				if state.hasOutput {
+					var usage Usage
+					if state.latestUsage.rawBytes != nil || state.latestUsage.Raw != nil {
+						if converted, convErr := convertAPIUsage(state.latestUsage); convErr == nil {
+							usage = converted
+						}
+					}
+					for _, part := range state.finishParts(StreamFinish{FinishReason: FinishReasonInterrupted, Usage: usage}) {
+						if !sendStreamPart(ctx, out, part) {
+							return
+						}
+					}
+				} else {
+					sendStreamPart(ctx, out, StreamError{Err: localStreamError("anthropic stream ended before message_stop", rawEvent, rawTruncated, io.ErrUnexpectedEOF, metadata)})
+				}
 			}
 			return
 		}
 	}
 }
 
+// streamPartHasOutput reports whether an emitted stream part carries real model
+// output (used to distinguish an interrupted response from an empty stream on
+// clean EOF before message_stop).
+func streamPartHasOutput(part StreamPart) bool {
+	switch p := part.(type) {
+	case StreamTextDelta:
+		return len(p.Text) > 0
+	case StreamReasoningDelta:
+		switch delta := p.Delta.(type) {
+		case ThinkingDelta:
+			return len(delta.Thinking) > 0
+		case SignatureDelta:
+			return len(delta.Signature) > 0
+		}
+	case StreamToolInputDelta:
+		if delta, ok := p.Delta.(InputJSONDelta); ok {
+			return len(delta.PartialJSON) > 0
+		}
+	case StreamToolCall, StreamToolResult, StreamSource:
+		return true
+	case StreamRaw:
+		switch p.Event.(type) {
+		case MCPToolListingContent, FallbackContent:
+			return true
+		}
+	}
+	return false
+}
+
 type streamBlockState struct {
 	typ, id, name             string
 	providerExecuted, dynamic bool
 	providerMetadata          ProviderMetadata
+	caller                    *ToolCallCallerInfo
 	toolsetName, memberName   string
 	initialInput              []byte
 	hasInputDelta             bool
@@ -1548,18 +2129,49 @@ type streamBlockState struct {
 
 type streamParserState struct {
 	started, messageDeltaSeen, stopped bool
+	hasOutput                          bool
 	messageID, model                   string
-	initialUsage                       apiUsage
+	initialUsage, latestUsage          apiUsage
 	blocks                             map[int]*streamBlockState
 	finish                             StreamFinish
 	hasWebSearchResults                bool
 	fallbackWebCitations               []Citation
 	inputTransformations               []InputTransformation
 	safeguardResults                   []SafeguardResult
+	includePings                       bool
+	tools                              []Tool
+}
+
+func (s *streamParserState) finishParts(finish StreamFinish) []StreamPart {
+	var parts []StreamPart
+	if !s.hasWebSearchResults {
+		for _, citation := range s.fallbackWebCitations {
+			if source, ok := citationToSource(citation); ok {
+				parts = append(parts, StreamSource{SourceContent: source})
+			}
+		}
+	}
+	if s.inputTransformations != nil || s.safeguardResults != nil {
+		meta := ProviderMetadata{}
+		if s.inputTransformations != nil {
+			meta["inputTransformations"] = s.inputTransformations
+		}
+		if s.safeguardResults != nil {
+			meta["safeguardResults"] = s.safeguardResults
+		}
+		finish.ProviderMetadata = meta
+	}
+	return append(parts, finish)
 }
 
 func (s *streamParserState) handle(eventType string, data, raw []byte, truncated bool, metadata streamErrorMetadata) ([]StreamPart, error) {
-	if eventType == "" || eventType == "ping" {
+	if eventType == "ping" {
+		if s.includePings {
+			return []StreamPart{StreamPing{}}, nil
+		}
+		return nil, nil
+	}
+	if eventType == "" {
 		return nil, nil
 	}
 	if s.messageDeltaSeen && eventType != "message_stop" {
@@ -1594,15 +2206,61 @@ func (s *streamParserState) handle(eventType string, data, raw []byte, truncated
 			return nil, fmt.Errorf("conflicting duplicate message_start")
 		}
 		s.started, s.messageID, s.model, s.initialUsage = true, message.Message.ID, message.Message.Model, message.Message.Usage
+		s.latestUsage = mergeAPIUsage(s.latestUsage, message.Message.Usage)
 		if message.Message.InputTransformations != nil {
 			s.inputTransformations = message.Message.InputTransformations
 		}
 		parts := []StreamPart{StreamStart{}, StreamResponseMetadata{ID: s.messageID, ModelID: s.model}}
-		for _, block := range message.Message.Content {
-			if block.Type != "fallback" {
-				continue
+		for contentIndex, contentBlock := range message.Message.Content {
+			switch contentBlock.Type {
+			case "tool_use":
+				if contentBlock.ToolsetName != "" {
+					if err := validateToolsetMember(contentBlock.ToolsetName, contentBlock.Name, s.tools); err != nil {
+						return nil, err
+					}
+					if isExplicitNullRawInput(contentBlock.Raw) {
+						return nil, &InvalidResponseDataError{Data: nil, Message: "Invalid toolset member input: expected an object."}
+					}
+					if err := validateToolsetMemberInput(contentBlock.Input); err != nil {
+						return nil, err
+					}
+				} else if contentBlock.Input != nil {
+					rawInput := anyToRawJSON(contentBlock.Input)
+					var object map[string]json.RawMessage
+					if json.Unmarshal(rawInput, &object) != nil || object == nil {
+						return nil, fmt.Errorf("message_start tool input is not a valid JSON object")
+					}
+				}
+				input := contentBlock.Input
+				if input == nil {
+					input = map[string]any{}
+				}
+				raw := anyToRawJSON(input)
+				call := ToolCallContent{Type: "tool-call", ToolCallID: contentBlock.ID, ToolName: contentBlock.Name, Input: raw, ProviderExecuted: contentBlock.ProviderExecuted, Dynamic: contentBlock.Dynamic, ProviderMetadata: contentBlock.ProviderMetadata, Caller: contentBlock.Caller}
+				if contentBlock.ToolsetName != "" {
+					toolsetInput := contentBlock.Input
+					if rawInput, ok := contentBlock.Raw["input"]; ok && len(rawInput) > 0 {
+						toolsetInput = json.RawMessage(rawInput)
+					}
+					raw = toToolsetMemberInput(contentBlock.Name, toolsetInput)
+					call.Input = raw
+					call.ToolsetName = contentBlock.ToolsetName
+				}
+				parts = append(parts,
+					StreamToolInputStart{ID: contentBlock.ID, ToolName: contentBlock.Name, ProviderExecuted: contentBlock.ProviderExecuted, Dynamic: contentBlock.Dynamic},
+					StreamToolInputDelta{ID: contentBlock.ID, Delta: InputJSONDelta{PartialJSON: string(raw)}},
+					StreamToolInputEnd{ID: contentBlock.ID},
+					StreamToolCall{ToolCallContent: call},
+				)
+			case "fallback":
+				parts = append(parts, StreamRaw{Event: FallbackContent{FromModel: fallbackModel(contentBlock.From), ToModel: fallbackModel(contentBlock.To)}})
+			default:
+				blockParts, err := s.handleContentBlockStart(contentIndex, contentBlock)
+				if err != nil {
+					return nil, err
+				}
+				parts = append(parts, blockParts...)
 			}
-			parts = append(parts, StreamRaw{Event: FallbackContent{FromModel: fallbackModel(block.From), ToModel: fallbackModel(block.To)}})
 		}
 		return parts, nil
 	case "content_block_start":
@@ -1616,41 +2274,7 @@ func (s *streamParserState) handle(eventType string, data, raw []byte, truncated
 		if event.Index == nil || *event.Index < 0 {
 			return nil, fmt.Errorf("content_block_start missing or invalid index")
 		}
-		if _, exists := s.blocks[*event.Index]; exists {
-			return nil, fmt.Errorf("duplicate content block index %d", *event.Index)
-		}
-		id := fmt.Sprint(*event.Index)
-		block := &streamBlockState{typ: event.ContentBlock.Type, id: event.ContentBlock.ID, name: event.ContentBlock.Name, providerExecuted: event.ContentBlock.ProviderExecuted, dynamic: event.ContentBlock.Dynamic, providerMetadata: event.ContentBlock.ProviderMetadata, toolsetName: event.ContentBlock.ToolsetName, memberName: event.ContentBlock.Name}
-		s.blocks[*event.Index] = block
-		switch event.ContentBlock.Type {
-		case "thinking", "redacted_thinking":
-			return []StreamPart{StreamReasoningStart{ID: id}}, nil
-		case "fallback":
-			return []StreamPart{StreamRaw{Event: FallbackContent{FromModel: fallbackModel(event.ContentBlock.From), ToModel: fallbackModel(event.ContentBlock.To)}}}, nil
-		case "compaction":
-			parts := []StreamPart{StreamTextStart{ID: id}}
-			if text := compactionBlockText(event.ContentBlock); text != "" {
-				parts = append(parts, StreamTextDelta{ID: id, Text: text})
-			}
-			return parts, nil
-		case "input_json", "tool_use", "server_tool_use", "mcp_tool_use":
-			if event.ContentBlock.Input != nil {
-				block.initialInput = append([]byte(nil), anyToRawJSON(event.ContentBlock.Input)...)
-			}
-			return []StreamPart{StreamToolInputStart{ID: id, ToolName: block.name, ProviderExecuted: block.providerExecuted || block.typ == "server_tool_use" || block.typ == "mcp_tool_use", Dynamic: block.dynamic}}, nil
-		case "source", "web_search_result", "web_fetch_result":
-			return []StreamPart{StreamSource{SourceContent: SourceContent{SourceType: event.ContentBlock.Type, ID: event.ContentBlock.ID, URL: event.ContentBlock.URL, Title: event.ContentBlock.Title, MediaType: event.ContentBlock.MediaType, Filename: event.ContentBlock.Filename}, ProviderMetadata: event.ContentBlock.ProviderMetadata}}, nil
-		case "tool_result", "mcp_tool_result", "web_fetch_tool_result", "web_search_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "tool_search_tool_result", "advisor_tool_result":
-			if isWebSearchResultsBlock(event.ContentBlock) {
-				s.hasWebSearchResults = true
-			}
-			return []StreamPart{StreamToolResult{ToolResultContent: ToolResultContent{Type: event.ContentBlock.Type, ToolCallID: event.ContentBlock.ToolUseID, Result: parseToolResultParts(event.ContentBlock.Content), IsError: event.ContentBlock.IsError, ProviderExecuted: event.ContentBlock.Type != "tool_result" || event.ContentBlock.ProviderExecuted, Dynamic: event.ContentBlock.Dynamic, ToolsetName: event.ContentBlock.ToolsetName, ProviderMetadata: event.ContentBlock.ProviderMetadata}}}, nil
-		case "text":
-			return []StreamPart{StreamTextStart{ID: id}}, nil
-		default:
-			delete(s.blocks, *event.Index)
-			return nil, fmt.Errorf("unsupported content block type %q", event.ContentBlock.Type)
-		}
+		return s.handleContentBlockStart(*event.Index, event.ContentBlock)
 	case "content_block_delta":
 		var event struct {
 			Index *int `json:"index"`
@@ -1718,6 +2342,9 @@ func (s *streamParserState) handle(eventType string, data, raw []byte, truncated
 			}
 			block.hasInputDelta = true
 			block.input.WriteString(event.Delta.PartialJSON)
+			if block.toolsetName != "" && block.typ == "tool_use" {
+				return nil, nil
+			}
 			return []StreamPart{StreamToolInputDelta{ID: id, Delta: InputJSONDelta{PartialJSON: event.Delta.PartialJSON}}}, nil
 		case "mcp_tool_use_delta":
 			if block.typ != "mcp_tool_use" {
@@ -1753,7 +2380,7 @@ func (s *streamParserState) handle(eventType string, data, raw []byte, truncated
 		}
 		block, ok := s.blocks[*event.Index]
 		if !ok {
-			return nil, fmt.Errorf("stop for inactive content block %d", *event.Index)
+			return nil, nil
 		}
 		delete(s.blocks, *event.Index)
 		id := fmt.Sprint(*event.Index)
@@ -1771,14 +2398,26 @@ func (s *streamParserState) handle(eventType string, data, raw []byte, truncated
 			if block.hasInputDelta {
 				raw = []byte(block.input.String())
 			}
+			var parts []StreamPart
 			if block.toolsetName != "" && block.typ == "tool_use" {
 				var decoded any
 				if len(raw) > 0 {
 					if err := json.Unmarshal(raw, &decoded); err != nil {
-						return nil, fmt.Errorf("tool input for block %d is not a valid JSON object", *event.Index)
+						return nil, &InvalidResponseDataError{Data: string(raw), Message: "Invalid toolset member input JSON."}
+					}
+					if decoded == nil {
+						return nil, &InvalidResponseDataError{Data: nil, Message: "Invalid toolset member input: expected an object."}
 					}
 				}
-				raw = toToolsetMemberInput(block.memberName, decoded)
+				if err := validateToolsetMemberInput(decoded); err != nil {
+					return nil, err
+				}
+				if len(raw) > 0 {
+					raw = toToolsetMemberInput(block.memberName, json.RawMessage(raw))
+				} else {
+					raw = toToolsetMemberInput(block.memberName, nil)
+				}
+				parts = append(parts, StreamToolInputDelta{ID: id, Delta: InputJSONDelta{PartialJSON: string(raw)}})
 			}
 			if len(raw) == 0 {
 				raw = []byte("{}")
@@ -1787,9 +2426,9 @@ func (s *streamParserState) handle(eventType string, data, raw []byte, truncated
 			if json.Unmarshal(raw, &object) != nil || object == nil {
 				return nil, fmt.Errorf("tool input for block %d is not a valid JSON object", *event.Index)
 			}
-			parts := []StreamPart{StreamToolInputEnd{ID: id}}
+			parts = append(parts, StreamToolInputEnd{ID: id})
 			if block.typ != "input_json" {
-				call := ToolCallContent{Type: streamToolCallType(block.typ), ToolCallID: block.id, ToolName: block.name, Input: append(json.RawMessage(nil), raw...), ProviderExecuted: block.providerExecuted || block.typ != "tool_use", Dynamic: block.dynamic, ProviderMetadata: block.providerMetadata}
+				call := ToolCallContent{Type: streamToolCallType(block.typ), ToolCallID: block.id, ToolName: block.name, Input: append(json.RawMessage(nil), raw...), ProviderExecuted: block.providerExecuted || block.typ != "tool_use", Dynamic: block.dynamic, ProviderMetadata: block.providerMetadata, Caller: block.caller}
 				if block.toolsetName != "" && block.typ == "tool_use" {
 					call.ToolsetName = block.toolsetName
 				}
@@ -1811,6 +2450,41 @@ func (s *streamParserState) handle(eventType string, data, raw []byte, truncated
 		if err := json.Unmarshal(data, &event); err != nil {
 			return nil, err
 		}
+		var parts []StreamPart
+		// Mirrors upstream 3a6896a: a max_tokens cutoff finalizes open client tool
+		// calls with their accumulated (possibly unterminated) input.
+		if event.Delta.StopReason == "max_tokens" {
+			var indices []int
+			for index, block := range s.blocks {
+				if block.typ == "tool_use" && !block.providerExecuted && block.toolsetName == "" {
+					indices = append(indices, index)
+				}
+			}
+			slices.Sort(indices)
+			for _, index := range indices {
+				block := s.blocks[index]
+				rawInput := json.RawMessage("{}")
+				if block.hasInputDelta {
+					rawInput = json.RawMessage(block.input.String())
+				} else if len(block.initialInput) > 0 {
+					rawInput = json.RawMessage(append([]byte(nil), block.initialInput...))
+				}
+				parts = append(parts,
+					StreamToolInputEnd{ID: fmt.Sprint(index)},
+					StreamToolCall{ToolCallContent: ToolCallContent{
+						Type:             "tool-call",
+						ToolCallID:       block.id,
+						ToolName:         block.name,
+						Input:            rawInput,
+						ProviderExecuted: block.providerExecuted,
+						Dynamic:          block.dynamic,
+						ProviderMetadata: block.providerMetadata,
+						Caller:           block.caller,
+					}},
+				)
+				delete(s.blocks, index)
+			}
+		}
 		if len(s.blocks) != 0 {
 			return nil, fmt.Errorf("message_delta with active content blocks")
 		}
@@ -1821,42 +2495,91 @@ func (s *streamParserState) handle(eventType string, data, raw []byte, truncated
 		if event.Delta.SafeguardResults != nil {
 			s.safeguardResults = event.Delta.SafeguardResults
 		}
-		usage := mergeAPIUsage(s.initialUsage, event.Usage)
-		converted, err := convertAPIUsage(usage)
+		s.latestUsage = mergeAPIUsage(s.latestUsage, event.Usage)
+		converted, err := convertAPIUsage(s.latestUsage)
 		if err != nil {
 			return nil, err
 		}
 		s.finish = StreamFinish{FinishReason: FinishReasonFromStopReason(event.Delta.StopReason), Usage: converted}
-		return nil, nil
+		return parts, nil
 	case "message_stop":
 		if len(s.blocks) != 0 {
 			return nil, fmt.Errorf("message_stop with active content blocks")
 		}
 		s.stopped = true
-		var parts []StreamPart
-		if !s.hasWebSearchResults {
-			for _, citation := range s.fallbackWebCitations {
-				if source, ok := citationToSource(citation); ok {
-					parts = append(parts, StreamSource{SourceContent: source})
-				}
-			}
-		}
-		finish := s.finish
-		if s.inputTransformations != nil || s.safeguardResults != nil {
-			meta := ProviderMetadata{}
-			if s.inputTransformations != nil {
-				meta["inputTransformations"] = s.inputTransformations
-			}
-			if s.safeguardResults != nil {
-				meta["safeguardResults"] = s.safeguardResults
-			}
-			finish.ProviderMetadata = meta
-		}
-		return append(parts, finish), nil
+		return s.finishParts(s.finish), nil
 	default:
 		return nil, fmt.Errorf("unsupported event type %q", eventType)
 	}
 	return nil, nil
+}
+
+func (s *streamParserState) handleContentBlockStart(index int, contentBlock apiContentBlock) ([]StreamPart, error) {
+	if _, exists := s.blocks[index]; exists {
+		return nil, fmt.Errorf("duplicate content block index %d", index)
+	}
+	if contentBlock.Type == "tool_use" && contentBlock.ToolsetName != "" {
+		if err := validateToolsetMember(contentBlock.ToolsetName, contentBlock.Name, s.tools); err != nil {
+			return nil, err
+		}
+		if isExplicitNullRawInput(contentBlock.Raw) {
+			return nil, &InvalidResponseDataError{Data: nil, Message: "Invalid toolset member input: expected an object."}
+		}
+		if err := validateToolsetMemberInput(contentBlock.Input); err != nil {
+			return nil, err
+		}
+	}
+	id := fmt.Sprint(index)
+	block := &streamBlockState{typ: contentBlock.Type, id: contentBlock.ID, name: contentBlock.Name, providerExecuted: contentBlock.ProviderExecuted, dynamic: contentBlock.Dynamic, providerMetadata: contentBlock.ProviderMetadata, caller: contentBlock.Caller, toolsetName: contentBlock.ToolsetName, memberName: contentBlock.Name}
+	// Only streaming blocks stay tracked in s.blocks; self-contained blocks emit
+	// their parts immediately and must not block message_delta/message_stop when
+	// a resumed message_start omits their content_block_stop.
+	switch contentBlock.Type {
+	case "thinking", "redacted_thinking":
+		s.blocks[index] = block
+		parts := []StreamPart{StreamReasoningStart{ID: id}}
+		if contentBlock.Thinking != "" {
+			parts = append(parts, StreamReasoningDelta{ID: id, Delta: ThinkingDelta{Thinking: contentBlock.Thinking}})
+		}
+		return parts, nil
+	case "fallback":
+		return []StreamPart{StreamRaw{Event: FallbackContent{FromModel: fallbackModel(contentBlock.From), ToModel: fallbackModel(contentBlock.To)}}}, nil
+	case "mcp_tool_listing":
+		return []StreamPart{StreamRaw{Event: MCPToolListingContent{
+			MCPServerName: contentBlock.MCPServerName,
+			Tools:         contentBlock.Tools,
+			Raw:           contentBlock.Raw,
+		}}}, nil
+	case "compaction":
+		s.blocks[index] = block
+		parts := []StreamPart{StreamTextStart{ID: id}}
+		if text := compactionBlockText(contentBlock); text != "" {
+			parts = append(parts, StreamTextDelta{ID: id, Text: text})
+		}
+		return parts, nil
+	case "input_json", "tool_use", "server_tool_use", "mcp_tool_use":
+		s.blocks[index] = block
+		if contentBlock.Input != nil {
+			block.initialInput = append([]byte(nil), anyToRawJSON(contentBlock.Input)...)
+		}
+		return []StreamPart{StreamToolInputStart{ID: id, ToolName: block.name, ProviderExecuted: block.providerExecuted || block.typ == "server_tool_use" || block.typ == "mcp_tool_use", Dynamic: block.dynamic}}, nil
+	case "source", "web_search_result", "web_fetch_result":
+		return []StreamPart{StreamSource{SourceContent: SourceContent{SourceType: contentBlock.Type, ID: contentBlock.ID, URL: contentBlock.URL, Title: contentBlock.Title, MediaType: contentBlock.MediaType, Filename: contentBlock.Filename}, ProviderMetadata: contentBlock.ProviderMetadata}}, nil
+	case "tool_result", "mcp_tool_result", "web_fetch_tool_result", "web_search_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "tool_search_tool_result", "advisor_tool_result":
+		if isWebSearchResultsBlock(contentBlock) {
+			s.hasWebSearchResults = true
+		}
+		return []StreamPart{StreamToolResult{ToolResultContent: ToolResultContent{Type: contentBlock.Type, ToolCallID: contentBlock.ToolUseID, Result: parseToolResultParts(contentBlock.Content), IsError: contentBlock.IsError, ProviderExecuted: contentBlock.Type != "tool_result" || contentBlock.ProviderExecuted, Dynamic: contentBlock.Dynamic, ToolsetName: contentBlock.ToolsetName, ProviderMetadata: contentBlock.ProviderMetadata}}}, nil
+	case "text":
+		s.blocks[index] = block
+		parts := []StreamPart{StreamTextStart{ID: id}}
+		if contentBlock.Text != "" {
+			parts = append(parts, StreamTextDelta{ID: id, Text: contentBlock.Text})
+		}
+		return parts, nil
+	default:
+		return nil, fmt.Errorf("unsupported content block type %q", contentBlock.Type)
+	}
 }
 
 func mergeAPIUsage(previous, later apiUsage) apiUsage {

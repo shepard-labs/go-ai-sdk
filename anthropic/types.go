@@ -3,6 +3,7 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 )
@@ -22,6 +23,9 @@ const (
 	ModelClaudeOpus55   ModelID = "claude-opus-5-5"
 	ModelClaudeFable51  ModelID = "claude-fable-5-1"
 	ModelClaudeSonnet55 ModelID = "claude-sonnet-5-5"
+	ModelClaudeFable52  ModelID = "claude-fable-5-2"
+	ModelClaudeOpus56   ModelID = "claude-opus-5-6"
+	ModelClaudeSonnet56 ModelID = "claude-sonnet-5-6"
 )
 
 type ModelCapabilities struct {
@@ -35,6 +39,8 @@ type ModelCapabilities struct {
 	RejectsBudgetThinking                  bool
 	RejectsForcedToolUse                   bool
 	SupportsBetweenToolsThinking           bool
+	DefaultPrefixMismatchBehavior          string
+	StrictSchemaEnforcement                bool
 }
 
 type Provider interface {
@@ -68,15 +74,75 @@ type SystemMessage struct {
 	CacheControl *CacheControl
 	ClearAt      string `json:"clear_at,omitempty"`
 	Effort       string `json:"effort,omitempty"`
+	// ToolChanges adds or removes tools between turns without invalidating the
+	// prompt cache.
+	//
+	// Only supported on system messages that appear mid-conversation (not the
+	// initial system prompt). A system message carrying tool changes must come
+	// right before an assistant message or at the end of the messages.
+	ToolChanges []ToolChange `json:"toolChanges,omitempty"`
 }
 
 func (SystemMessage) IsMessage() {}
+
+// ToolChange is a mid-conversation tool change on a SystemMessage: an addition
+// by reference (ToolAdditionByName), an addition by value (ToolAdditionByValue),
+// or a removal by name (ToolRemovalByName).
+type ToolChange interface{ IsToolChange() }
+
+// ToolAdditionByName adds a tool by reference to a tool declared in the tools
+// option (typically with DeferLoading). Emits the
+// mid-conversation-tool-changes-2026-07-01 beta unless the same inline system
+// message also carries a tool addition by value.
+type ToolAdditionByName struct {
+	ToolName string `json:"toolName"`
+}
+
+func (ToolAdditionByName) IsToolChange() {}
+
+// ToolAdditionByValue adds a function or provider tool defined inline, in the
+// same shape as an entry of the tools option. Emits the inline-tools-2026-09-15
+// beta, which also covers changes by reference on the same message.
+type ToolAdditionByValue struct {
+	Tool Tool `json:"tool"`
+}
+
+func (ToolAdditionByValue) IsToolChange() {}
+
+// ToolRemovalByName removes a tool by reference to its name. Emits the
+// mid-conversation-tool-changes-2026-07-01 beta unless the same inline system
+// message also carries a tool addition by value.
+type ToolRemovalByName struct {
+	ToolName string `json:"toolName"`
+}
+
+func (ToolRemovalByName) IsToolChange() {}
+
+// InvalidArgumentError reports a request argument that failed local validation
+// before any HTTP call (mirrors InvalidArgumentError in @ai-sdk/provider).
+type InvalidArgumentError struct {
+	Argument string
+	Message  string
+}
+
+func (e *InvalidArgumentError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Argument != "" {
+		return fmt.Sprintf("anthropic: invalid argument %s: %s", e.Argument, e.Message)
+	}
+	return "anthropic: invalid argument: " + e.Message
+}
 
 type UserMessage struct{ Content []UserContent }
 
 func (UserMessage) IsMessage() {}
 
-type AssistantMessage struct{ Content []AssistantContent }
+type AssistantMessage struct {
+	Content      []AssistantContent
+	CacheControl *CacheControl
+}
 
 func (AssistantMessage) IsMessage() {}
 
@@ -100,6 +166,7 @@ type ImageSource struct {
 	MediaType string
 	Data      string
 	URL       string
+	FileID    string
 }
 
 type DocumentContent struct{ Source DocumentSource }
@@ -111,6 +178,7 @@ type DocumentSource struct {
 	MediaType string
 	Data      string
 	URL       string
+	FileID    string
 }
 
 type ThinkingContent struct {
@@ -146,6 +214,7 @@ type ToolCallContent struct {
 	ProviderMetadata ProviderMetadata
 	Caller           *ToolCallCallerInfo
 	Raw              map[string]json.RawMessage
+	CacheControl     *CacheControl
 }
 
 func (ToolCallContent) IsAssistantContent() {}
@@ -160,6 +229,7 @@ type ServerToolUseContent struct {
 	Caller           *ToolCallCallerInfo
 	Dynamic          bool
 	Raw              map[string]json.RawMessage
+	CacheControl     *CacheControl
 }
 
 func (ServerToolUseContent) IsAssistantContent() {}
@@ -174,6 +244,7 @@ type MCPToolUseContent struct {
 	ProviderMetadata ProviderMetadata
 	Dynamic          bool
 	Raw              map[string]json.RawMessage
+	CacheControl     *CacheControl
 }
 
 func (MCPToolUseContent) IsAssistantContent() {}
@@ -192,6 +263,7 @@ type ToolResultContent struct {
 	Caller           *ToolCallCallerInfo
 	Raw              map[string]json.RawMessage
 	RawContent       json.RawMessage
+	CacheControl     *CacheControl
 }
 
 func (ToolResultContent) IsUserContent()      {}
@@ -206,6 +278,16 @@ type FallbackContent struct {
 func (FallbackContent) IsAssistantContent() {}
 func (FallbackContent) IsResponseContent()  {}
 func (FallbackContent) IsContent()          {}
+
+type MCPToolListingContent struct {
+	MCPServerName string
+	Tools         []map[string]any
+	Raw           map[string]json.RawMessage
+}
+
+func (MCPToolListingContent) IsAssistantContent() {}
+func (MCPToolListingContent) IsResponseContent()  {}
+func (MCPToolListingContent) IsContent()          {}
 
 type ToolResultPart interface{ IsToolResultPart() }
 
@@ -385,7 +467,13 @@ type OutputTokensDetails struct {
 	ThinkingTokens *uint64 `json:"thinking_tokens"`
 }
 
-type UsageIteration struct{ InputTokens, OutputTokens int }
+type UsageIteration struct {
+	Type                                           string
+	Model                                          string
+	InputTokens, OutputTokens                      int
+	CacheCreationInputTokens, CacheReadInputTokens int
+	CacheCreation                                  *CacheCreationUsage
+}
 type ExecutorIteration struct{ InputTokens, OutputTokens int }
 type AdvisorIteration struct{ InputTokens, OutputTokens int }
 
@@ -454,6 +542,8 @@ const (
 	FinishReasonContentFilter FinishReason = "content-filter"
 	FinishReasonError         FinishReason = "error"
 	FinishReasonUnknown       FinishReason = "unknown"
+	FinishReasonOther         FinishReason = "other"
+	FinishReasonInterrupted   FinishReason = "interrupted"
 )
 
 type Usage struct {
@@ -488,9 +578,36 @@ type GenerateOptions struct {
 	PresencePenalty  *float64
 	Seed             *int
 	Thinking         *ThinkingConfig
+	// Reasoning is the provider-neutral reasoning option. When Thinking is set
+	// on the same call, Thinking takes precedence and Reasoning is ignored.
+	Reasoning *ReasoningOptions
 }
 
 type StreamOptions = GenerateOptions
+
+// ReasoningEffort is a provider-neutral reasoning effort level. String values
+// match llm.ReasoningEffort so callers can convert between the two directly.
+type ReasoningEffort string
+
+const (
+	ReasoningNone            ReasoningEffort = "none"
+	ReasoningMinimal         ReasoningEffort = "minimal"
+	ReasoningLow             ReasoningEffort = "low"
+	ReasoningMedium          ReasoningEffort = "medium"
+	ReasoningHigh            ReasoningEffort = "high"
+	ReasoningXHigh           ReasoningEffort = "xhigh"
+	ReasoningMax             ReasoningEffort = "max"
+	ReasoningProviderDefault ReasoningEffort = "provider-default"
+)
+
+// ReasoningOptions controls provider-neutral reasoning/thinking behavior for a
+// single generation call. Explicit Thinking configuration takes precedence over
+// Reasoning. A nil Reasoning (or empty/provider-default Effort with no
+// BudgetTokens) leaves thinking configuration at its model defaults.
+type ReasoningOptions struct {
+	Effort       ReasoningEffort
+	BudgetTokens *int
+}
 
 type GenerateRequest struct {
 	Messages []Message
@@ -629,6 +746,12 @@ func (StreamError) IsStreamPart() {}
 type StreamRaw struct{ Event any }
 
 func (StreamRaw) IsStreamPart() {}
+
+// StreamPing is a transport-only ping event emitted when ModelOptions.IncludePings
+// is enabled. It carries no generated content and does not affect usage or finish reason.
+type StreamPing struct{}
+
+func (StreamPing) IsStreamPart() {}
 
 type ThinkingDelta struct{ Thinking string }
 

@@ -6,12 +6,14 @@ func FinishReasonFromStopReason(reason string) FinishReason {
 		return FinishReasonStop
 	case "refusal":
 		return FinishReasonContentFilter
+	case "schema_enforcement_failed":
+		return FinishReasonError
 	case "max_tokens", "model_context_window_exceeded":
 		return FinishReasonLength
 	case "tool_use":
 		return FinishReasonToolCalls
 	case "compaction":
-		return FinishReason("other")
+		return FinishReasonOther
 	default:
 		return FinishReasonUnknown
 	}
