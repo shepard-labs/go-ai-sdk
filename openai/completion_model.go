@@ -85,6 +85,7 @@ func (m *openaiCompletionLanguageModel) buildCompletionRequest(opts GenerateOpti
 	//   - Stop sequences automatically include "\n<user>:" unless overridden.
 	var prompt string
 	for _, msg := range opts.Messages {
+		// (completion prompt assembly below)
 		switch part := msg.(type) {
 		case SystemMessage:
 			return nil, nil, InvalidPromptError{Message: "unexpected system message in completion prompt: " + part.Content}
@@ -230,7 +231,8 @@ func (m *openaiCompletionLanguageModel) runCompletionStream(ctx context.Context,
 	headers := resp.Headers.Clone()
 	sresp.Headers = headers
 	state := newCompletionStreamState()
-	processSSEStream(resp.Body, func(raw []byte) bool {
+	fatal := false
+	scanErr := processSSEStream(resp.Body, func(raw []byte) bool {
 		select {
 		case <-ctx.Done():
 			return false
@@ -239,6 +241,7 @@ func (m *openaiCompletionLanguageModel) runCompletionStream(ctx context.Context,
 		var chunk completionStreamChunk
 		if err := json.Unmarshal(raw, &chunk); err != nil {
 			parts <- StreamError{Err: InvalidResponseDataError{Message: err.Error()}}
+			fatal = true
 			return false
 		}
 		if len(chunk.Choices) > 0 {
@@ -253,6 +256,17 @@ func (m *openaiCompletionLanguageModel) runCompletionStream(ctx context.Context,
 		}
 		return true
 	})
+	if scanErr != nil {
+		parts <- StreamError{Err: scanErr}
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		parts <- StreamError{Err: err}
+		return
+	}
+	if fatal {
+		return
+	}
 	if state.textStart {
 		parts <- StreamTextEnd{ID: "txt-0"}
 	}

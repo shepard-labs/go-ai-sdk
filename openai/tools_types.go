@@ -24,8 +24,27 @@ type CodeInterpreterArgs struct {
 
 // CodeInterpreterContainer identifies a container for code_interpreter.
 type CodeInterpreterContainer struct {
-	Type    string   `json:"type,omitempty"`
-	FileIDs []string `json:"file_ids,omitempty"`
+	Type          string                        `json:"type,omitempty"`
+	FileIDs       []string                      `json:"file_ids,omitempty"`
+	MemoryLimit   *string                       `json:"memory_limit,omitempty"`
+	NetworkPolicy *CodeInterpreterNetworkPolicy `json:"network_policy,omitempty"`
+}
+
+// CodeInterpreterNetworkPolicy configures network access for a
+// code_interpreter container. JSON tags are snake_case to match the
+// container passthrough in the responses/chat request builders.
+type CodeInterpreterNetworkPolicy struct {
+	Type           string                        `json:"type,omitempty"`
+	AllowedDomains []string                      `json:"allowed_domains,omitempty"`
+	DomainSecrets  []CodeInterpreterDomainSecret `json:"domain_secrets,omitempty"`
+}
+
+// CodeInterpreterDomainSecret is a credential scoped to one allowed domain
+// in a code_interpreter network policy.
+type CodeInterpreterDomainSecret struct {
+	Domain string `json:"domain,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Value  string `json:"value,omitempty"`
 }
 
 // FileSearchArgs is the configuration for the file_search provider tool.
@@ -106,10 +125,18 @@ type ShellLocalSkill struct {
 
 // WebSearchArgs is the configuration for the web_search provider tool.
 type WebSearchArgs struct {
-	ExternalWebAccess *bool                  `json:"externalWebAccess,omitempty"`
-	Filters           *WebSearchFilters      `json:"filters,omitempty"`
-	SearchContextSize *string                `json:"searchContextSize,omitempty"`
-	UserLocation      *WebSearchUserLocation `json:"userLocation,omitempty"`
+	ExternalWebAccess  *bool                   `json:"externalWebAccess,omitempty"`
+	Filters            *WebSearchFilters       `json:"filters,omitempty"`
+	ImageSettings      *WebSearchImageSettings `json:"imageSettings,omitempty"`
+	SearchContentTypes []string                `json:"searchContentTypes,omitempty"`
+	SearchContextSize  *string                 `json:"searchContextSize,omitempty"`
+	UserLocation       *WebSearchUserLocation  `json:"userLocation,omitempty"`
+}
+
+// WebSearchImageSettings configures image results for the web_search tool.
+type WebSearchImageSettings struct {
+	Caption    *bool `json:"caption,omitempty"`
+	MaxResults *int  `json:"maxResults,omitempty"`
 }
 
 // WebSearchFilters restricts web_search to specific allowed domains,
@@ -144,6 +171,7 @@ type MCPArgs struct {
 	RequireApproval   *MCPRequireApproval `json:"requireApproval,omitempty"`
 	ServerDescription *string             `json:"serverDescription,omitempty"`
 	ServerURL         *string             `json:"serverUrl,omitempty"`
+	TunnelID          *string             `json:"tunnelId,omitempty"`
 }
 
 // MCPRequireApproval describes when the MCP tool should request approval.

@@ -1,8 +1,13 @@
 package openai
 
 import (
+	"encoding/json"
+	"fmt"
+	"math"
 	"math/rand"
 	"net/http"
+	"reflect"
+	"strings"
 	"time"
 )
 
@@ -108,4 +113,219 @@ func derefString(s *string, fallback string) string {
 		return fallback
 	}
 	return *s
+}
+
+// stringifyJSONValue renders v as a JSON string (strings are always JSON-quoted).
+// Values are marshaled with encoding/json first so struct tags, json.RawMessage,
+// and custom MarshalJSON behavior are preserved; values encoding/json cannot
+// marshal (cycles, NaN/Inf, channels, etc.) fall back to a cycle-safe sanitizer
+// that replaces cycles with "[Circular]".
+func stringifyJSONValue(v any) string {
+	if out, err := json.Marshal(v); err == nil {
+		return string(out)
+	}
+	safe := sanitizeJSONValue(reflect.ValueOf(v), map[jsonVisit]bool{})
+	out, err := json.Marshal(safe)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	return string(out)
+}
+
+type jsonVisit struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
+func sanitizeJSONValue(v reflect.Value, ancestors map[jsonVisit]bool) any {
+	if !v.IsValid() {
+		return nil
+	}
+	if v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return nil
+		}
+		return sanitizeJSONValue(v.Elem(), ancestors)
+	}
+	if v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	if v.CanInterface() {
+		if marshaler, ok := v.Interface().(json.Marshaler); ok {
+			raw, err := marshaler.MarshalJSON()
+			if err != nil {
+				return fmt.Sprint(v.Interface())
+			}
+			return json.RawMessage(raw)
+		}
+		if err, ok := v.Interface().(error); ok && !typeHasExportedFields(v.Type()) {
+			return err.Error()
+		}
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		visit := jsonVisit{typ: v.Type(), ptr: v.Pointer()}
+		if ancestors[visit] {
+			return "[Circular]"
+		}
+		ancestors[visit] = true
+		defer delete(ancestors, visit)
+		return sanitizeJSONValue(v.Elem(), ancestors)
+	case reflect.Map:
+		if v.IsNil() {
+			return nil
+		}
+		visit := jsonVisit{typ: v.Type(), ptr: v.Pointer()}
+		if ancestors[visit] {
+			return "[Circular]"
+		}
+		ancestors[visit] = true
+		defer delete(ancestors, visit)
+		out := make(map[string]any, v.Len())
+		iter := v.MapRange()
+		for iter.Next() {
+			out[fmt.Sprint(iter.Key().Interface())] = sanitizeJSONValue(iter.Value(), ancestors)
+		}
+		return out
+	case reflect.Slice:
+		if v.IsNil() {
+			return nil
+		}
+		if v.Type().Elem().Kind() == reflect.Uint8 {
+			return append([]byte(nil), v.Bytes()...)
+		}
+		if v.Len() > 0 {
+			visit := jsonVisit{typ: v.Type(), ptr: v.Pointer()}
+			if ancestors[visit] {
+				return "[Circular]"
+			}
+			ancestors[visit] = true
+			defer delete(ancestors, visit)
+		}
+		out := make([]any, v.Len())
+		for i := range v.Len() {
+			out[i] = sanitizeJSONValue(v.Index(i), ancestors)
+		}
+		return out
+	case reflect.Array:
+		out := make([]any, v.Len())
+		for i := range v.Len() {
+			out[i] = sanitizeJSONValue(v.Index(i), ancestors)
+		}
+		return out
+	case reflect.Struct:
+		out := map[string]any{}
+		typ := v.Type()
+		for i := range v.NumField() {
+			field := typ.Field(i)
+			if field.PkgPath != "" && !field.Anonymous {
+				continue
+			}
+			name, omitEmpty, skip := jsonFieldName(field)
+			if skip {
+				continue
+			}
+			if omitEmpty && isEmptyJSONValue(v.Field(i)) {
+				continue
+			}
+			value := sanitizeJSONValue(v.Field(i), ancestors)
+			if field.Anonymous && name == "" {
+				if fields, ok := value.(map[string]any); ok {
+					for k, val := range fields {
+						out[k] = val
+					}
+					continue
+				}
+			}
+			if name == "" {
+				name = field.Name
+			}
+			out[name] = value
+		}
+		return out
+	case reflect.Float32, reflect.Float64:
+		f := v.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Sprint(v.Interface())
+		}
+		return v.Interface()
+	case reflect.Complex64, reflect.Complex128, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		return fmt.Sprint(v.Interface())
+	default:
+		if v.CanInterface() {
+			return v.Interface()
+		}
+		return fmt.Sprint(v)
+	}
+}
+
+func jsonFieldName(field reflect.StructField) (name string, omitEmpty bool, skip bool) {
+	tag, ok := field.Tag.Lookup("json")
+	if !ok {
+		return "", false, false
+	}
+	name, opts, _ := strings.Cut(tag, ",")
+	if name == "-" {
+		return "", false, true
+	}
+	for opt := range strings.SplitSeq(opts, ",") {
+		if opt == "omitempty" {
+			omitEmpty = true
+		}
+	}
+	return name, omitEmpty, false
+}
+
+func typeHasExportedFields(t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return true
+	}
+	for i := range t.NumField() {
+		if t.Field(i).PkgPath == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// isEmptyJSONValue mirrors encoding/json's isEmptyValue for omitempty.
+func isEmptyJSONValue(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Array, reflect.Map, reflect.Slice, reflect.String:
+		return v.Len() == 0
+	case reflect.Bool:
+		return !v.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return v.Int() == 0
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return v.Uint() == 0
+	case reflect.Float32, reflect.Float64:
+		return v.Float() == 0
+	case reflect.Interface, reflect.Pointer:
+		return v.IsNil()
+	}
+	return false
+}
+
+// mergeProviderOptionsOpenAI merges the "openai" provider options with the
+// deprecated "openai-compatible" / "openaiCompatible" keys, in that
+// precedence order (later keys win), mirroring mergeChatOpenAIOptions.
+func mergeProviderOptionsOpenAI(opts ProviderOptions) (map[string]any, []Warning) {
+	merged := map[string]any{}
+	var warnings []Warning
+	for _, key := range []string{"openai", "openai-compatible", "openaiCompatible"} {
+		if _, ok := opts[key]; !ok {
+			continue
+		}
+		if key == "openai-compatible" {
+			warnings = append(warnings, Warning{Type: "other", Message: "The 'openai-compatible' key in providerOptions is deprecated. Use 'openai' instead."})
+		}
+		for k, v := range opts[key] {
+			merged[k] = v
+		}
+	}
+	return merged, warnings
 }

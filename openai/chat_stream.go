@@ -37,7 +37,7 @@ func (m *openaiChatLanguageModel) runChatStream(
 	var usageShape chatUsageShape
 	metadataSent := false
 
-	processSSEStream(resp.Body, func(raw []byte) bool {
+	scanErr := processSSEStream(resp.Body, func(raw []byte) bool {
 		select {
 		case <-ctx.Done():
 			return false
@@ -51,6 +51,7 @@ func (m *openaiChatLanguageModel) runChatStream(
 		if err := json.Unmarshal(rawCopy, &chunk); err != nil {
 			parts <- StreamError{Err: InvalidResponseDataError{Message: err.Error(), Data: string(rawCopy)}}
 			state.finishReason = errorFinishReason()
+			state.rawFinishReason = ""
 			state.fatal = true
 			return false
 		}
@@ -70,6 +71,7 @@ func (m *openaiChatLanguageModel) runChatStream(
 			}
 			parts <- StreamError{Err: apiErr}
 			state.finishReason = errorFinishReason()
+			state.rawFinishReason = ""
 			state.fatal = true
 			return false
 		}
@@ -95,22 +97,76 @@ func (m *openaiChatLanguageModel) runChatStream(
 		}
 		if len(chunk.Choices) > 0 {
 			choice := chunk.Choices[0]
+			// Store the raw finish reason and map it at flush, after all
+			// chunks (including a refusal in the same chunk as the finish
+			// reason) have been read (upstream 646a7e3c).
 			if choice.FinishReason != nil && *choice.FinishReason != "" {
-				state.finishReason = chatFinishReasonFromString(*choice.FinishReason)
+				state.rawFinishReason = *choice.FinishReason
+			}
+			// Collect logprobs of every chunk (content followed by refusal
+			// per chunk), not only the last chunk (upstream 646a7e3c).
+			// logprobs is kept as RawMessage on chatStreamChoice so non-object
+			// values (e.g. [] or false from compatible servers) are ignored
+			// instead of failing the whole chunk unmarshal.
+			var lp map[string]any
+			if len(choice.Logprobs) > 0 && json.Unmarshal(choice.Logprobs, &lp) == nil && lp != nil {
+				contentLP, hasContent := lp["content"]
+				refusalLP, hasRefusalLP := lp["refusal"]
+				if (hasContent && contentLP != nil) || (hasRefusalLP && refusalLP != nil) {
+					if !state.hasLogprobs {
+						state.hasLogprobs = true
+						state.streamedLogprobs = []any{}
+					}
+					if arr, ok := contentLP.([]any); ok {
+						state.streamedLogprobs = append(state.streamedLogprobs, arr...)
+					}
+					if arr, ok := refusalLP.([]any); ok {
+						state.streamedLogprobs = append(state.streamedLogprobs, arr...)
+					}
+				}
 			}
 			m.processChatStreamDelta(parts, state, choice.Delta)
 		}
 		return true
 	})
+	if scanErr != nil {
+		parts <- StreamError{Err: scanErr}
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		parts <- StreamError{Err: err}
+		return
+	}
 	if state.fatal {
 		return
 	}
 	state.flushChatStreamState(parts)
+	if state.finishReason.Raw == "error" {
+		// A tool-finalization error already determined the finish reason.
+	} else if state.rawFinishReason != "" {
+		state.finishReason = chatFinishReasonFromStringRefusal(state.rawFinishReason, state.hasRefusal)
+	} else if state.finishReason.Unified == "" {
+		// Clean EOF without the provider's finish signal (upstream 43ad966e).
+		state.finishReason = FinishReason{Unified: "interrupted"}
+	}
 	finalUsage := buildChatUsage(latestRawUsage, usageShape)
 	// Compose provider metadata from prediction-token details.
 	usageMeta := buildChatProviderMetadataFromUsage(latestRawUsage)
 	otherMeta := buildChatProviderMetadata("openai.chat", metadataKey, state.providerOptions, usageShape)
 	finalMeta := mergeProviderMetadata(usageMeta, otherMeta)
+	if state.hasLogprobs {
+		om := map[string]any{}
+		if existing, ok := finalMeta["openai"].(map[string]any); ok {
+			for k, v := range existing {
+				om[k] = v
+			}
+		}
+		om["logprobs"] = state.streamedLogprobs
+		if finalMeta == nil {
+			finalMeta = ProviderMetadata{}
+		}
+		finalMeta["openai"] = om
+	}
 	parts <- StreamFinish{FinishReason: state.finishReason, Usage: finalUsage, ProviderMetadata: finalMeta}
 	sresp.ProviderMetadata = finalMeta
 }
@@ -128,14 +184,22 @@ type chatStreamChunk struct {
 type chatStreamChoice struct {
 	Delta        chatStreamDelta `json:"delta"`
 	FinishReason *string         `json:"finish_reason"`
+	Logprobs     json.RawMessage `json:"logprobs"`
 }
 
 type chatStreamDelta struct {
 	Content          string               `json:"content"`
+	Refusal          string               `json:"refusal"`
 	ReasoningContent string               `json:"reasoning_content"`
 	Reasoning        string               `json:"reasoning"`
+	Audio            *chatStreamAudio     `json:"audio"`
 	ToolCalls        []chatStreamToolCall `json:"tool_calls"`
 	Annotations      []map[string]any     `json:"annotations"`
+}
+
+// chatStreamAudio mirrors delta.audio on audio chat completions.
+type chatStreamAudio struct {
+	Transcript string `json:"transcript"`
 }
 
 type chatStreamToolCall struct {
@@ -178,13 +242,20 @@ type chatStreamState struct {
 	reasoningActive bool
 	textStarted     bool
 	finishReason    FinishReason
-	toolCalls       map[int]*chatStreamToolState
-	pendingArgs     map[int]string
-	toolCallCount   int
-	toolSeqNext     int
-	providerOptions ProviderOptions
-	metadataKey     string
-	fatal           bool
+	// rawFinishReason is the provider finish reason from the last chunk,
+	// mapped to a unified reason only at flush (so a refusal arriving in
+	// the same chunk counts). Empty means no finish signal was seen.
+	rawFinishReason  string
+	hasRefusal       bool
+	streamedLogprobs []any
+	hasLogprobs      bool
+	toolCalls        map[int]*chatStreamToolState
+	pendingArgs      map[int]string
+	toolCallCount    int
+	toolSeqNext      int
+	providerOptions  ProviderOptions
+	metadataKey      string
+	fatal            bool
 }
 
 func newChatStreamState() *chatStreamState {
@@ -206,8 +277,17 @@ func errorFinishReason() FinishReason {
 }
 
 func chatFinishReasonFromString(reason string) FinishReason {
+	return chatFinishReasonFromStringRefusal(reason, false)
+}
+
+// chatFinishReasonFromStringRefusal maps a provider finish reason; a
+// `stop` with a refusal present is a content-filter (upstream f6dbf04b).
+func chatFinishReasonFromStringRefusal(reason string, hasRefusal bool) FinishReason {
 	switch reason {
 	case "stop":
+		if hasRefusal {
+			return FinishReason{Unified: "content-filter", Raw: reason}
+		}
 		return FinishReason{Unified: "stop", Raw: reason}
 	case "length":
 		return FinishReason{Unified: "length", Raw: reason}
@@ -251,7 +331,21 @@ func (m *openaiChatLanguageModel) processChatStreamDelta(parts chan<- StreamPart
 		}
 		parts <- StreamReasoningDelta{ID: "reasoning-0", Text: reasoning}
 	}
+	// Content, refusal, and audio-transcript deltas all append to the same
+	// text part (upstream f6dbf04b for refusals; audio mirrors the buffered
+	// transcript fallback).
+	textDeltas := make([]string, 0, 3)
 	if delta.Content != "" {
+		textDeltas = append(textDeltas, delta.Content)
+	}
+	if delta.Refusal != "" {
+		state.hasRefusal = true
+		textDeltas = append(textDeltas, delta.Refusal)
+	}
+	if delta.Audio != nil && delta.Audio.Transcript != "" {
+		textDeltas = append(textDeltas, delta.Audio.Transcript)
+	}
+	for _, textDelta := range textDeltas {
 		if state.reasoningActive {
 			parts <- StreamReasoningEnd{ID: "reasoning-0"}
 			state.reasoningActive = false
@@ -260,7 +354,7 @@ func (m *openaiChatLanguageModel) processChatStreamDelta(parts chan<- StreamPart
 			state.textStarted = true
 			parts <- StreamTextStart{ID: "txt-0"}
 		}
-		parts <- StreamTextDelta{ID: "txt-0", Text: delta.Content}
+		parts <- StreamTextDelta{ID: "txt-0", Text: textDelta}
 	}
 	if len(delta.ToolCalls) > 0 {
 		if state.reasoningActive {
@@ -638,16 +732,18 @@ func toCamelCase(str string) string {
 	return b.String()
 }
 
-func processSSEStream(body io.Reader, onChunk func([]byte) bool) {
+func processSSEStream(body io.Reader, onChunk func([]byte) bool) error {
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 1<<16), 1<<24)
+	// Grow from a 64KiB initial buffer up to 512MiB per event (upstream
+	// 80d778a6 bound for large stream events).
+	scanner.Buffer(make([]byte, 0, 64<<10), 512<<20)
 	var buf []byte
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
 			if len(buf) > 0 {
 				if !onChunk(buf) {
-					return
+					return nil
 				}
 				buf = nil
 			}
@@ -658,16 +754,17 @@ func processSSEStream(body io.Reader, onChunk func([]byte) bool) {
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if payload == "[DONE]" {
-			return
+			return nil
 		}
 		buf = append(buf, payload...)
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
+		return err
 	}
 	if len(buf) > 0 {
 		_ = onChunk(buf)
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		_ = err
-	}
+	return nil
 }
 
 // keep imports stable

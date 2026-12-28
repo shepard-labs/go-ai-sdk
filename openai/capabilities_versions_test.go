@@ -3,7 +3,8 @@ package openai
 import "testing"
 
 // TestModelCapabilitiesFutureGptVersions verifies anchored version parsing:
-// gpt-5.7+ classifies like the enumerated gpt-5.x reasoning family.
+// unlisted gpt-5.7+ IDs classify as reasoning models using upstream's generic
+// unknownReasoningModel row (which does not allow sampling at effort "none").
 func TestModelCapabilitiesFutureGptVersions(t *testing.T) {
 	for _, modelID := range []string{"gpt-5.7", "gpt-5.7-mini", "gpt-5.10", "GPT-5.8"} {
 		caps := ModelCapabilitiesForID(modelID)
@@ -13,8 +14,8 @@ func TestModelCapabilitiesFutureGptVersions(t *testing.T) {
 		if caps.SystemMessageMode != "developer" {
 			t.Errorf("%s: SystemMessageMode = %q, want developer", modelID, caps.SystemMessageMode)
 		}
-		if !caps.SupportsNonReasoningParameters {
-			t.Errorf("%s: SupportsNonReasoningParameters should be true", modelID)
+		if caps.SupportsNonReasoningParameters {
+			t.Errorf("%s: SupportsNonReasoningParameters should be false for unlisted reasoning models", modelID)
 		}
 		if got := MaxCompletionTokensForModel(modelID); got != 128000 {
 			t.Errorf("%s: MaxCompletionTokensForModel = %d, want 128000", modelID, got)

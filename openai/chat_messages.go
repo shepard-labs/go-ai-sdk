@@ -20,12 +20,20 @@ import (
 //   - tool messages emit a single {role: "tool", tool_call_id, content} per
 //     result (skipping tool-approval-response parts).
 func (m *openaiChatLanguageModel) convertChatMessages(messages []Message, chatOptions map[string]any, body map[string]any) ([]map[string]any, error) {
+	converted, _, err := m.convertChatMessagesWithWarnings(messages, chatOptions, body)
+	return converted, err
+}
+
+// convertChatMessagesWithWarnings is convertChatMessages plus the warnings
+// collected while converting (currently: per-message `name` handling).
+func (m *openaiChatLanguageModel) convertChatMessagesWithWarnings(messages []Message, chatOptions map[string]any, body map[string]any) ([]map[string]any, []Warning, error) {
 	systemMode := "system"
 	if v, ok := body["__systemMessageMode"]; ok {
 		if s, ok := v.(string); ok && s != "" {
 			systemMode = s
 		}
 	}
+	var warnings []Warning
 	converted := make([]map[string]any, 0, len(messages))
 	for _, message := range messages {
 		switch msg := message.(type) {
@@ -43,30 +51,82 @@ func (m *openaiChatLanguageModel) convertChatMessages(messages []Message, chatOp
 				"role":    role,
 				"content": msg.Content,
 			}
+			applyChatMessageName(out, msg.ProviderOptions, &warnings)
 			converted = append(converted, out)
 		case UserMessage:
 			out, err := m.convertUserMessage(msg)
 			if err != nil {
-				return nil, err
+				return nil, warnings, err
 			}
+			applyChatMessageName(out, msg.ProviderOptions, &warnings)
 			converted = append(converted, out)
 		case AssistantMessage:
 			out, err := m.convertAssistantMessage(msg)
 			if err != nil {
-				return nil, err
+				return nil, warnings, err
 			}
+			applyChatMessageName(out, msg.ProviderOptions, &warnings)
 			converted = append(converted, out)
 		case ToolMessage:
+			if toolMessageHasName(msg) {
+				warnings = append(warnings, Warning{Type: "unsupported", Feature: "message name on tool messages"})
+			}
 			outs, err := convertToolMessage(msg)
 			if err != nil {
-				return nil, err
+				return nil, warnings, err
 			}
 			converted = append(converted, outs...)
 		default:
-			return nil, InvalidPromptError{Message: fmt.Sprintf("unsupported message type %T", message)}
+			return nil, warnings, InvalidPromptError{Message: fmt.Sprintf("unsupported message type %T", message)}
 		}
 	}
-	return converted, nil
+	return converted, warnings, nil
+}
+
+// chatMessageName extracts ProviderOptions["openai"]["name"] following the
+// responseToolCaller nested-map pattern. present reports whether the key
+// was set at all; valid reports whether it was a string.
+func chatMessageName(opts ProviderMetadata) (name string, present, valid bool) {
+	if opts == nil {
+		return "", false, false
+	}
+	openaiOpts, ok := opts["openai"].(map[string]any)
+	if !ok {
+		return "", false, false
+	}
+	raw, present := openaiOpts["name"]
+	if !present || raw == nil {
+		return "", false, false
+	}
+	name, valid = raw.(string)
+	return name, true, valid
+}
+
+// applyChatMessageName forwards a valid message name onto the wire message
+// and warns when a configured name has the wrong type (upstream 243bf221).
+func applyChatMessageName(out map[string]any, opts ProviderMetadata, warnings *[]Warning) {
+	name, present, valid := chatMessageName(opts)
+	if !present {
+		return
+	}
+	if !valid {
+		*warnings = append(*warnings, Warning{Type: "unsupported", Feature: "message name", Details: "providerOptions.openai.name must be a string"})
+		return
+	}
+	out["name"] = name
+}
+
+// toolMessageHasName reports whether any tool result part carries an
+// openai.name (ToolMessage itself has no ProviderOptions field in this port).
+func toolMessageHasName(msg ToolMessage) bool {
+	for _, content := range msg.Content {
+		if part, ok := content.(ToolResultContent); ok {
+			if _, present, _ := chatMessageName(part.ProviderOptions); present {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *openaiChatLanguageModel) convertUserMessage(msg UserMessage) (map[string]any, error) {
@@ -269,11 +329,16 @@ func (m *openaiChatLanguageModel) convertAssistantMessage(msg AssistantMessage) 
 }
 
 // chatToolCallArguments renders tool-call input as the wire arguments
-// string. Empty input becomes "{}" so strict-mode requests never send a
-// null or empty arguments payload.
+// string (upstream 4ae6986c serializeToolCallArguments): a valid JSON
+// object string is preserved verbatim; empty, malformed, or non-object
+// input becomes "{}" so strict-mode requests never send a null, empty, or
+// non-object arguments payload.
 func chatToolCallArguments(input json.RawMessage) string {
 	trimmed := strings.TrimSpace(string(input))
-	if trimmed == "" || trimmed == "null" {
+	if trimmed == "" || !json.Valid(input) {
+		return "{}"
+	}
+	if trimmed[0] != '{' {
 		return "{}"
 	}
 	return string(input)
@@ -306,19 +371,23 @@ func convertToolMessage(msg ToolMessage) ([]map[string]any, error) {
 
 func convertToolResultOutput(output ToolResultOutput) (string, error) {
 	switch output.Type {
-	case "text", "error-text":
+	case "text":
 		if s, ok := output.Value.(string); ok {
 			return s, nil
 		}
 		return fmt.Sprint(output.Value), nil
+	case "error-text", "error-json":
+		// Tool errors are wrapped in an `error` object so the model can
+		// distinguish failure from success (upstream 32ff7ad3, serialized
+		// with the cycle-safe serializer in 4ae6986c).
+		return stringifyJSONValue(map[string]any{"error": output.Value}), nil
 	case "execution-denied":
 		if output.Reason != "" {
 			return output.Reason, nil
 		}
 		return "Tool call execution denied.", nil
-	case "content", "json", "error-json":
-		bytes, err := json.Marshal(output.Value)
-		return string(bytes), err
+	case "content", "json":
+		return stringifyJSONValue(output.Value), nil
 	default:
 		return "", InvalidPromptError{Message: "unsupported tool result output type " + output.Type}
 	}

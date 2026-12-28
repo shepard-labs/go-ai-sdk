@@ -165,7 +165,7 @@ func TestExtraConvertToolMessageSkipsApprovalResponse(t *testing.T) {
 }
 
 // TestExtraConvertToolMessageErrorTextResult verifies that the "error-text"
-// output type is forwarded as a string content.
+// output type is JSON-encoded with an "error" wrapper.
 func TestExtraConvertToolMessageErrorTextResult(t *testing.T) {
 	out, err := convertToolMessage(ToolMessage{Content: []ToolContent{
 		ToolResultContent{ToolResultContent: openaicompatible.ToolResultContent{ToolCallID: "c1", Output: ToolResultOutput{Type: "error-text", Value: "boom"}}},
@@ -173,7 +173,7 @@ func TestExtraConvertToolMessageErrorTextResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("convert: %v", err)
 	}
-	if out[0]["content"] != "boom" {
+	if out[0]["content"] != `{"error":"boom"}` {
 		t.Errorf("content: %v", out[0]["content"])
 	}
 }
@@ -222,7 +222,7 @@ func TestExtraConvertToolMessageContentResult(t *testing.T) {
 }
 
 // TestExtraConvertToolMessageErrorJSONResult verifies that the "error-json"
-// output type is JSON-marshaled.
+// output type is JSON-marshaled with an "error" wrapper.
 func TestExtraConvertToolMessageErrorJSONResult(t *testing.T) {
 	out, err := convertToolMessage(ToolMessage{Content: []ToolContent{
 		ToolResultContent{ToolResultContent: openaicompatible.ToolResultContent{ToolCallID: "c1", Output: ToolResultOutput{Type: "error-json", Value: map[string]any{"err": "oops"}}}},
@@ -230,7 +230,7 @@ func TestExtraConvertToolMessageErrorJSONResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("convert: %v", err)
 	}
-	if out[0]["content"] != `{"err":"oops"}` {
+	if out[0]["content"] != `{"error":{"err":"oops"}}` {
 		t.Errorf("content: %v", out[0]["content"])
 	}
 }

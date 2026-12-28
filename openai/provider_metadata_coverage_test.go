@@ -39,12 +39,56 @@ func TestChatProviderMetadataLogprobs(t *testing.T) {
 	if om["modelId"] != "gpt-4o" {
 		t.Errorf("modelId = %v", om["modelId"])
 	}
-	lp, ok := om["logprobs"].(map[string]any)
+	lp, ok := om["logprobs"].([]any)
 	if !ok {
-		t.Fatalf("expected logprobs, got %T", om["logprobs"])
+		t.Fatalf("expected logprobs array, got %T", om["logprobs"])
 	}
-	if _, has := lp["content"]; !has {
-		t.Errorf("logprobs should have content key: %v", lp)
+	if len(lp) != 1 {
+		t.Fatalf("expected 1 logprob entry, got %d: %v", len(lp), lp)
+	}
+	entry, ok := lp[0].(map[string]any)
+	if !ok || entry["token"] != "hi" {
+		t.Errorf("unexpected logprob entry: %v", lp[0])
+	}
+}
+
+// TestChatProviderMetadataLogprobsContentAndRefusal verifies that content and
+// refusal logprobs are combined into a single ordered array.
+func TestChatProviderMetadataLogprobsContentAndRefusal(t *testing.T) {
+	respBody := `{
+		"id":"chat-1",
+		"created":1,
+		"model":"gpt-4o",
+		"choices":[{
+			"message":{"role":"assistant","content":"hi","refusal":"no"},
+			"finish_reason":"stop",
+			"logprobs":{
+				"content":[{"token":"hi","logprob":-0.1}],
+				"refusal":[{"token":"no","logprob":-0.2}]
+			}
+		}],
+		"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+	}`
+	f := &recordingFetcher{responses: []*http.Response{response(200, respBody)}}
+	p := newOpenAIForTest(f, "https://example.test/v1")
+	result, err := p.Chat("gpt-4o").DoGenerate(context.Background(), GenerateOptions{
+		Messages: []Message{UserMessage{Content: []UserContent{TextContent{Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("DoGenerate: %v", err)
+	}
+	om, ok := result.ProviderMetadata["openai"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected providerMetadata[openai], got %v", result.ProviderMetadata)
+	}
+	lp, ok := om["logprobs"].([]any)
+	if !ok || len(lp) != 2 {
+		t.Fatalf("expected 2 combined logprobs, got %#v", om["logprobs"])
+	}
+	first, _ := lp[0].(map[string]any)
+	second, _ := lp[1].(map[string]any)
+	if first["token"] != "hi" || second["token"] != "no" {
+		t.Errorf("expected content then refusal logprobs, got %v", lp)
 	}
 }
 

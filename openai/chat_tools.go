@@ -65,8 +65,14 @@ func (m *openaiChatLanguageModel) convertFunctionTool(t Tool) (map[string]any, [
 	if t.Description != "" {
 		fn["description"] = t.Description
 	}
+	var warnings []Warning
 	if t.InputSchema != nil {
-		fn["parameters"] = t.InputSchema
+		parameters, schemaWarnings, err := normalizeOpenAIJSONSchema(t.InputSchema)
+		warnings = append(warnings, schemaWarnings...)
+		if err != nil {
+			return nil, warnings, err
+		}
+		fn["parameters"] = parameters
 	}
 	if strict {
 		fn["strict"] = true
@@ -84,7 +90,7 @@ func (m *openaiChatLanguageModel) convertFunctionTool(t Tool) (map[string]any, [
 	return map[string]any{
 		"type":     "function",
 		"function": fn,
-	}, nil, nil
+	}, warnings, nil
 }
 
 func (m *openaiChatLanguageModel) convertProviderTool(t Tool) (map[string]any, []Warning, error) {
@@ -190,6 +196,23 @@ func (m *openaiChatLanguageModel) convertProviderTool(t Tool) (map[string]any, [
 		if v, ok := args["filters"].(map[string]any); ok {
 			payload["filters"] = v
 		}
+		if v, ok := args["imageSettings"].(map[string]any); ok {
+			imageSettings := map[string]any{}
+			if caption, ok := v["caption"]; ok && caption != nil {
+				imageSettings["caption"] = caption
+			}
+			if maxResults, ok := v["maxResults"]; ok && maxResults != nil {
+				imageSettings["max_results"] = maxResults
+			} else if maxResults, ok := v["max_results"]; ok && maxResults != nil {
+				imageSettings["max_results"] = maxResults
+			}
+			payload["image_settings"] = imageSettings
+		}
+		if v, ok := args["searchContentTypes"].([]any); ok {
+			payload["search_content_types"] = v
+		} else if v, ok := args["searchContentTypes"].([]string); ok {
+			payload["search_content_types"] = v
+		}
 		if v, ok := args["searchContextSize"].(string); ok && v != "" {
 			payload["search_context_size"] = v
 		}
@@ -207,12 +230,21 @@ func (m *openaiChatLanguageModel) convertProviderTool(t Tool) (map[string]any, [
 		}
 		return payload, nil, nil
 	case "mcp":
+		tunnelID, _ := args["tunnelId"].(string)
+		serverURL, _ := args["serverUrl"].(string)
+		connectorID, _ := args["connectorId"].(string)
+		if tunnelID != "" && (serverURL != "" || connectorID != "") {
+			return nil, nil, InvalidPromptError{Message: "tunnelId cannot be combined with serverUrl or connectorId."}
+		}
 		payload := map[string]any{"type": "mcp"}
 		if v, ok := args["serverLabel"].(string); ok {
 			payload["server_label"] = v
 		}
-		if v, ok := args["serverUrl"].(string); ok {
-			payload["server_url"] = v
+		if serverURL != "" {
+			payload["server_url"] = serverURL
+		}
+		if tunnelID != "" {
+			payload["tunnel_id"] = tunnelID
 		}
 		if v, ok := args["headers"].(map[string]any); ok {
 			payload["headers"] = v

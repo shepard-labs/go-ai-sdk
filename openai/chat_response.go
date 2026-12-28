@@ -35,6 +35,9 @@ func (m *openaiChatLanguageModel) parseChatResponse(body []byte, requestBody []b
 		result.Response.Timestamp = &ts
 	}
 	choices, _ := raw["choices"].([]any)
+	if len(choices) == 0 {
+		return GenerateResult{}, InvalidResponseDataError{Message: "chat completion response contains no choices", Data: string(body)}
+	}
 	// First-pass: collect logprobs from the first choice (per spec).
 	var firstLogprobs any
 	for _, c := range choices {
@@ -47,12 +50,29 @@ func (m *openaiChatLanguageModel) parseChatResponse(body []byte, requestBody []b
 				firstLogprobs = lp
 			}
 		}
+		msg, hasMsg := choice["message"].(map[string]any)
+		refusal, _ := msg["refusal"].(string)
+		hasRefusal := hasMsg && refusal != ""
 		if fr, ok := choice["finish_reason"].(string); ok && fr != "" {
-			result.FinishReason = chatFinishReasonFromString(fr)
+			result.FinishReason = chatFinishReasonFromStringRefusal(fr, hasRefusal)
 		}
-		if msg, ok := choice["message"].(map[string]any); ok {
+		if hasMsg {
+			// Text precedence: content, else audio transcript (audio
+			// completions return content null with the spoken words in
+			// message.audio.transcript).
+			text := ""
 			if content, ok := msg["content"].(string); ok && content != "" {
-				result.Content = append(result.Content, TextContent{Text: content})
+				text = content
+			} else if audio, ok := msg["audio"].(map[string]any); ok {
+				text, _ = audio["transcript"].(string)
+			}
+			if text != "" {
+				result.Content = append(result.Content, TextContent{Text: text})
+			}
+			// Refusals surface as text after any content (upstream
+			// f6dbf04b); both are kept when both are present.
+			if hasRefusal {
+				result.Content = append(result.Content, TextContent{Text: refusal})
 			}
 			if reasoning, ok := msg["reasoning_content"].(string); ok && reasoning != "" {
 				result.Content = append(result.Content, ReasoningContent{Text: reasoning})
@@ -94,6 +114,35 @@ func (m *openaiChatLanguageModel) parseChatResponse(body []byte, requestBody []b
 			}
 		}
 	}
+	// Per-spec providerMetadata["openai"] keys: responseId / modelId / logprobs
+	// are populated even when usage is absent or null; prediction token
+	// details require the usage block.
+	om := map[string]any{}
+	if id, ok := raw["id"].(string); ok && id != "" {
+		om["responseId"] = id
+	}
+	if model, ok := raw["model"].(string); ok && model != "" {
+		om["modelId"] = model
+	}
+	if lp, ok := firstLogprobs.(map[string]any); ok {
+		// Content logprobs followed by refusal logprobs, in emission
+		// order (upstream 646a7e3c). Explicitly empty logprobs are
+		// reported as an empty array.
+		contentLP, hasContent := lp["content"]
+		refusalLP, hasRefusalLP := lp["refusal"]
+		if (hasContent && contentLP != nil) || (hasRefusalLP && refusalLP != nil) {
+			combined := []any{}
+			if arr, ok := contentLP.([]any); ok {
+				combined = append(combined, arr...)
+			}
+			if arr, ok := refusalLP.([]any); ok {
+				combined = append(combined, arr...)
+			}
+			om["logprobs"] = combined
+		}
+	} else if firstLogprobs != nil {
+		om["logprobs"] = firstLogprobs
+	}
 	if usage, ok := raw["usage"].(map[string]any); ok {
 		var shape chatUsageShape
 		encoded, _ := json.Marshal(usage)
@@ -105,19 +154,6 @@ func (m *openaiChatLanguageModel) parseChatResponse(body []byte, requestBody []b
 			}
 		}
 		result.Usage = buildChatUsage(encoded, shape)
-		// Per-spec providerMetadata["openai"] keys (always populated when we
-		// have a usage block, since responseId / modelId / logprobs may also
-		// be useful to callers).
-		om := map[string]any{}
-		if id, ok := raw["id"].(string); ok && id != "" {
-			om["responseId"] = id
-		}
-		if model, ok := raw["model"].(string); ok && model != "" {
-			om["modelId"] = model
-		}
-		if firstLogprobs != nil {
-			om["logprobs"] = firstLogprobs
-		}
 		if cd, ok := usage["completion_tokens_details"].(map[string]any); ok {
 			if v, ok := cd["accepted_prediction_tokens"].(float64); ok {
 				om["acceptedPredictionTokens"] = int(v)
@@ -126,9 +162,9 @@ func (m *openaiChatLanguageModel) parseChatResponse(body []byte, requestBody []b
 				om["rejectedPredictionTokens"] = int(v)
 			}
 		}
-		if len(om) > 0 {
-			result.ProviderMetadata = ProviderMetadata{"openai": om}
-		}
+	}
+	if len(om) > 0 {
+		result.ProviderMetadata = ProviderMetadata{"openai": om}
 	}
 	return result, nil
 }

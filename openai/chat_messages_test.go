@@ -246,7 +246,7 @@ func TestConvertToolResultOutput(t *testing.T) {
 		{
 			"error-text",
 			openaicompatible.ToolResultOutput{Type: "error-text", Value: "boom"},
-			"boom",
+			`{"error":"boom"}`,
 		},
 		{
 			"execution-denied-default",

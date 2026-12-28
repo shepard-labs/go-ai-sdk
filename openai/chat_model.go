@@ -2,7 +2,9 @@ package openai
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"slices"
 
 	"github.com/shepard-labs/go-ai-sdk/openaicompatible"
 )
@@ -99,15 +101,23 @@ func (m *openaiChatLanguageModel) buildChatRequest(opts GenerateOptions) (chatRe
 	warnings := append([]Warning(nil), deprecatedWarnings...)
 	body := map[string]any{"model": m.modelID}
 
+	// Resolve reasoning effort first so parameter stripping can honor the
+	// effective effort (e.g. "none" forced by function-tool compatibility).
+	resolvedEffort, hasResolvedEffort, reasoningWarnings, err := resolveChatReasoningEffort(m.modelID, caps, chatOptions, opts)
+	warnings = append(warnings, reasoningWarnings...)
+	if err != nil {
+		return chatRequestConfig{}, err
+	}
+
 	// Per-model parameter stripping.
 	// Temperature is kept only when:
 	//   - model is not reasoning at all, OR
 	//   - model is gpt-5.1 family (SupportsNonReasoningParameters) AND reasoningEffort == "none"
-	isNoneEffort := caps.SupportsNonReasoningParameters && reasoningEffortIsNone(chatOptions)
+	isNoneEffort := caps.SupportsNonReasoningParameters && hasResolvedEffort && resolvedEffort == "none"
 	stripTemperature := caps.StripsTemperatureAlways ||
 		(caps.IsReasoningModel && !isNoneEffort)
 	stripTopP := caps.IsReasoningModel && !isNoneEffort
-	stripLogprobs := caps.IsReasoningModel
+	stripLogprobs := caps.IsReasoningModel && !isNoneEffort
 	stripLogitBias := caps.IsReasoningModel
 	stripFreq := caps.IsReasoningModel
 	stripPresence := caps.IsReasoningModel
@@ -157,8 +167,12 @@ func (m *openaiChatLanguageModel) buildChatRequest(opts GenerateOptions) (chatRe
 	if v, ok := chatOptions["user"]; ok {
 		body["user"] = v
 	}
-	if v, ok := chatOptions["reasoningEffort"]; ok {
-		body["reasoning_effort"] = v
+	if hasResolvedEffort {
+		body["reasoning_effort"] = resolvedEffort
+	}
+	if v := providerOptions["openai"]["reasoningSummary"]; v != nil {
+		msg := "reasoningSummary is only supported by the Responses API, not the Chat Completions API"
+		warnings = append(warnings, Warning{Type: "unsupported", Feature: "reasoningSummary", Details: msg, Message: msg})
 	}
 	if v, ok := chatOptions["textVerbosity"]; ok {
 		body["verbosity"] = v
@@ -198,7 +212,10 @@ func (m *openaiChatLanguageModel) buildChatRequest(opts GenerateOptions) (chatRe
 	}
 	if v, ok := chatOptions["promptCacheRetention"]; ok {
 		retention, _ := v.(string)
-		if retention != "" && !caps.SupportsNonReasoningParameters && retention == "24h" {
+		if isGPT6OrLaterModel(m.modelID) && v != nil {
+			msg := "promptCacheRetention is not supported by GPT-6 and later models; use promptCacheOptions instead"
+			warnings = append(warnings, Warning{Type: "unsupported", Feature: "promptCacheRetention", Details: msg, Message: msg})
+		} else if retention != "" && !caps.SupportsNonReasoningParameters && retention == "24h" {
 			warnings = append(warnings, Warning{Type: "other", Message: "promptCacheRetention \"24h\" is only supported on gpt-5.1 family"})
 		} else if retention != "" {
 			body["prompt_cache_retention"] = retention
@@ -245,14 +262,18 @@ func (m *openaiChatLanguageModel) buildChatRequest(opts GenerateOptions) (chatRe
 	}
 
 	// Response format.
-	responseFormat, formatWarnings := m.chatResponseFormat(opts, chatOptions)
+	responseFormat, formatWarnings, err := m.chatResponseFormat(opts, chatOptions)
 	warnings = append(warnings, formatWarnings...)
+	if err != nil {
+		return chatRequestConfig{}, err
+	}
 	if responseFormat != nil {
 		body["response_format"] = responseFormat
 	}
 
 	// Messages.
-	messages, err := m.convertChatMessages(opts.Messages, chatOptions, body)
+	messages, msgWarnings, err := m.convertChatMessagesWithWarnings(opts.Messages, chatOptions, body)
+	warnings = append(warnings, msgWarnings...)
 	if err != nil {
 		return chatRequestConfig{}, err
 	}
@@ -297,7 +318,7 @@ type chatRequestConfig struct {
 }
 
 // chatResponseFormat builds the response_format payload for chat.
-func (m *openaiChatLanguageModel) chatResponseFormat(opts GenerateOptions, chatOptions map[string]any) (map[string]any, []Warning) {
+func (m *openaiChatLanguageModel) chatResponseFormat(opts GenerateOptions, chatOptions map[string]any) (map[string]any, []Warning, error) {
 	var warnings []Warning
 	var schema any
 	name := ""
@@ -318,9 +339,14 @@ func (m *openaiChatLanguageModel) chatResponseFormat(opts GenerateOptions, chatO
 		description = opts.ResponseFormat.Description
 	}
 	if !isJSON {
-		return nil, warnings
+		return nil, warnings, nil
 	}
 	if schema != nil {
+		normalizedSchema, schemaWarnings, err := normalizeOpenAIJSONSchema(schema)
+		warnings = append(warnings, schemaWarnings...)
+		if err != nil {
+			return nil, warnings, err
+		}
 		if name == "" {
 			name = "response"
 		}
@@ -330,39 +356,131 @@ func (m *openaiChatLanguageModel) chatResponseFormat(opts GenerateOptions, chatO
 				strict = b
 			}
 		}
-		jsonSchema := map[string]any{"schema": schema, "strict": strict, "name": name}
+		jsonSchema := map[string]any{"schema": normalizedSchema, "strict": strict, "name": name}
 		if description != "" {
 			jsonSchema["description"] = description
 		}
-		return map[string]any{"type": "json_schema", "json_schema": jsonSchema}, warnings
+		return map[string]any{"type": "json_schema", "json_schema": jsonSchema}, warnings, nil
 	}
-	return map[string]any{"type": "json_object"}, warnings
+	return map[string]any{"type": "json_object"}, warnings, nil
 }
 
-// reasoningEffortIsNone returns true when the merged chat provider options
-// include reasoningEffort == "none".
-func reasoningEffortIsNone(chatOptions map[string]any) bool {
-	effort, ok := chatOptions["reasoningEffort"].(string)
-	return ok && effort == "none"
+// chatReasoningLevels lists reasoning effort levels in ascending order for
+// closest-level mapping on Chat Completions.
+var chatReasoningLevels = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+// resolveChatReasoningEffort resolves reasoning_effort for Chat Completions:
+//   - Provider reasoningEffort is validated against caps.SupportedReasoningEfforts
+//     when non-nil: unsupported values emit an unsupported warning (feature
+//     "reasoningEffort") and are omitted.
+//   - "max" is Responses-only and excluded from Chat supported efforts; a
+//     requested "max" maps to the nearest supported lower effort (or higher if
+//     no lower exists) with a compatibility warning (feature "reasoning").
+//   - Models that reject function tools together with reasoning on Chat are
+//     forced to reasoning_effort "none" (with a compatibility warning) when the
+//     caller did not set reasoningEffort and supplied function tools, provided
+//     the model supports "none"; otherwise UnsupportedFunctionalityError is
+//     returned.
+func resolveChatReasoningEffort(modelID string, caps Capabilities, chatOptions map[string]any, opts GenerateOptions) (string, bool, []Warning, error) {
+	var warnings []Warning
+
+	providerEffort, providerEffortSet := chatOptions["reasoningEffort"].(string)
+	if providerEffort == "" {
+		providerEffortSet = false
+	}
+
+	hasFunctionTools := false
+	for _, t := range opts.Tools {
+		if t.Type == "function" {
+			hasFunctionTools = true
+			break
+		}
+	}
+
+	if !caps.SupportsChatFunctionToolsWithReasoning && !providerEffortSet && hasFunctionTools {
+		if !slices.Contains(caps.SupportedReasoningEfforts, "none") {
+			return "", false, nil, UnsupportedFunctionalityError{
+				Functionality: fmt.Sprintf("function tools with %s in the Chat Completions API; use the Responses API instead", modelID),
+			}
+		}
+		msg := modelID + " does not support function tools with reasoning in the Chat Completions API. reasoning effort set to \"none\". Use the Responses API to combine reasoning with function tools."
+		warnings = append(warnings, Warning{Type: "compatibility", Feature: "reasoning", Details: msg, Message: msg})
+		return "none", true, warnings, nil
+	}
+
+	if !providerEffortSet {
+		return "", false, nil, nil
+	}
+
+	if caps.SupportedReasoningEfforts != nil && !slices.Contains(caps.SupportedReasoningEfforts, providerEffort) {
+		msg := fmt.Sprintf("reasoningEffort %q is not supported by model %s", providerEffort, modelID)
+		warnings = append(warnings, Warning{Type: "unsupported", Feature: "reasoningEffort", Details: msg, Message: msg})
+		return "", false, warnings, nil
+	}
+
+	if providerEffort != "max" {
+		return providerEffort, true, warnings, nil
+	}
+
+	// "max" is Responses-only on Chat: map down to the nearest supported level.
+	chatSupported := filterChatSupportedEfforts(caps.SupportedReasoningEfforts)
+	mapped, ok := closestChatReasoningEffort(providerEffort, chatSupported)
+	if !ok {
+		msg := fmt.Sprintf("reasoningEffort %q is not supported by model %s", providerEffort, modelID)
+		warnings = append(warnings, Warning{Type: "unsupported", Feature: "reasoningEffort", Details: msg, Message: msg})
+		return "", false, warnings, nil
+	}
+	msg := fmt.Sprintf("reasoning %q is not directly supported by this model. mapped to effort %q.", providerEffort, mapped)
+	warnings = append(warnings, Warning{Type: "compatibility", Feature: "reasoning", Details: msg, Message: msg})
+	return mapped, true, warnings, nil
+}
+
+// filterChatSupportedEfforts removes Responses-only "max" from a supported
+// efforts list, preserving nil (unknown) as nil.
+func filterChatSupportedEfforts(efforts []string) []string {
+	if efforts == nil {
+		return nil
+	}
+	out := make([]string, 0, len(efforts))
+	for _, e := range efforts {
+		if e != "max" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// closestChatReasoningEffort returns the closest allowed effort to requested:
+// the nearest lower level first, then the nearest higher level. "max" is never
+// returned because Chat Completions does not support it.
+func closestChatReasoningEffort(requested string, supported []string) (string, bool) {
+	reqIdx := slices.Index(chatReasoningLevels, requested)
+	if reqIdx == -1 {
+		return "", false
+	}
+	isAllowed := func(level string) bool {
+		if level == "max" {
+			return false
+		}
+		return supported == nil || slices.Contains(supported, level)
+	}
+	for i := reqIdx - 1; i >= 0; i-- {
+		if isAllowed(chatReasoningLevels[i]) {
+			return chatReasoningLevels[i], true
+		}
+	}
+	for i := reqIdx + 1; i < len(chatReasoningLevels); i++ {
+		if isAllowed(chatReasoningLevels[i]) {
+			return chatReasoningLevels[i], true
+		}
+	}
+	return "", false
 }
 
 // mergeChatOpenAIOptions returns a merged map of OpenAI chat provider
 // options from the caller-supplied ProviderOptions.
 func mergeChatOpenAIOptions(opts ProviderOptions) (map[string]any, []Warning) {
-	merged := map[string]any{}
-	var warnings []Warning
-	for _, key := range []string{"openai", "openai-compatible", "openaiCompatible"} {
-		if _, ok := opts[key]; !ok {
-			continue
-		}
-		if key == "openai-compatible" {
-			warnings = append(warnings, Warning{Type: "other", Message: "The 'openai-compatible' key in providerOptions is deprecated. Use 'openai' instead."})
-		}
-		for k, v := range opts[key] {
-			merged[k] = v
-		}
-	}
-	return merged, warnings
+	return mergeProviderOptionsOpenAI(opts)
 }
 
 // convertChatMessages, convertChatTools, convertChatToolChoice, parseChatResponse,

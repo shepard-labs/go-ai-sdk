@@ -73,7 +73,7 @@ func TestStrictModeEmptySchemaSerializesEmptyObject(t *testing.T) {
 			wantAbsent bool
 			want       any
 		}{
-			{"nil-schema-default-strict", Tool{Type: "function", Name: "f"}, false, map[string]any{}},
+			{"nil-schema-default-non-strict-omitted", Tool{Type: "function", Name: "f"}, true, nil},
 			{"nil-schema-explicit-strict", Tool{Type: "function", Name: "f", Strict: boolP(true)}, false, map[string]any{}},
 			{"nil-schema-non-strict-omitted", Tool{Type: "function", Name: "f", Strict: boolP(false)}, true, nil},
 			{"schema-preserved", Tool{Type: "function", Name: "f", InputSchema: schema}, false, schema},
