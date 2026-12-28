@@ -172,7 +172,7 @@ func decodeCombinedQueriesResults(t *testing.T, raw []byte) map[string]any {
 	return out
 }
 
-// asBytes converts an `any` to []byte if possible, otherwise fails the test.
+// asBytes converts an `any` (bytes, string, or structured map/slice) to []byte.
 func asBytes(t *testing.T, v any) []byte {
 	t.Helper()
 	if b, ok := v.([]byte); ok {
@@ -181,6 +181,9 @@ func asBytes(t *testing.T, v any) []byte {
 	if s, ok := v.(string); ok {
 		return []byte(s)
 	}
-	t.Fatalf("cannot convert %T to []byte", v)
-	return nil
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("cannot marshal %T to []byte: %v", v, err)
+	}
+	return b
 }

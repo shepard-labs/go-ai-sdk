@@ -32,7 +32,7 @@ func TestResponsesReasoningSummaryDefaultsDetailed(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			m := &openaiResponsesModel{modelID: "gpt-4o"}
+			m := &openaiResponsesModel{modelID: "gpt-5"}
 			body, _, err := m.buildResponsesRequest(ResponsesGenerateOptions{
 				Messages:        []Message{UserMessage{Content: []UserContent{TextContent{Text: "hi"}}}},
 				Reasoning:       c.reasoning,
@@ -345,8 +345,10 @@ func TestResponsesStoreFalseReplaysShellCallNatively(t *testing.T) {
 				ProviderExecuted: true,
 			}}},
 			ToolMessage{Content: []ToolContent{ToolResultContent{
-				ToolResultContent: openaicompatible.ToolResultContent{ToolCallID: "sc-call", Output: ToolResultOutput{Type: "text", Value: "ok"}},
-				ToolName:          "shell",
+				ToolResultContent: openaicompatible.ToolResultContent{ToolCallID: "sc-call", Output: ToolResultOutput{Type: "json", Value: map[string]any{
+					"output": []any{map[string]any{"stdout": "ok", "stderr": "", "outcome": map[string]any{"type": "exit", "exitCode": 0}}},
+				}}},
+				ToolName: "shell",
 			}}},
 		},
 		Tools: []Tool{Shell(ShellArgs{})},
@@ -518,7 +520,7 @@ func TestResponsesToolResultBreakpointPassthrough(t *testing.T) {
 			if tc.breakpoint != nil {
 				result.ProviderOptions = openaicompatible.ProviderMetadata{"openai": map[string]any{"breakpoint": tc.breakpoint}}
 			}
-			res, err := p.Responses("gpt-4o").DoGenerate(context.Background(), ResponsesGenerateOptions{
+			res, err := p.Responses("gpt-5.6").DoGenerate(context.Background(), ResponsesGenerateOptions{
 				Messages: []Message{
 					UserMessage{Content: []UserContent{TextContent{Text: "hi"}}},
 					ToolMessage{Content: []ToolContent{ToolResultContent{

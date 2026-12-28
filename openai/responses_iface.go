@@ -56,13 +56,14 @@ type ResponsesStreamOptions struct {
 
 // ResponsesGenerateResult is the result of a non-streaming Responses call.
 type ResponsesGenerateResult struct {
-	Content          []Content
-	FinishReason     FinishReason
-	Usage            Usage
-	Warnings         []Warning
-	ProviderMetadata ProviderMetadata
-	Request          RequestMetadata
-	Response         ResponseMetadata
+	Content              []Content
+	StructuredOutputText string
+	FinishReason         FinishReason
+	Usage                Usage
+	Warnings             []Warning
+	ProviderMetadata     ProviderMetadata
+	Request              RequestMetadata
+	Response             ResponseMetadata
 }
 
 // ResponsesStreamResult is the result of a Responses streaming call.

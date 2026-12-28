@@ -65,16 +65,25 @@ func TestResponsesForwardsTruncationMaxAndParallel(t *testing.T) {
 	}
 }
 
-// Verifies that the responses API forwards top_logprobs / logprobs.
+// Verifies that the responses API forwards top_logprobs / logprobs on
+// non-reasoning models (reasoning models strip logprobs unless effort is none).
 func TestResponsesForwardsLogprobs(t *testing.T) {
-	body := runResponsesWithOptions(t, ProviderOptions{
-		"openai": map[string]any{
+	respBody := `{"id":"r","created_at":1,"model":"gpt-4o","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+	f := &recordingFetcher{responses: []*http.Response{response(200, respBody)}}
+	p := newOpenAIForTest(f, "https://example.test/v1")
+	result, err := p.Responses("gpt-4o").DoGenerate(context.Background(), ResponsesGenerateOptions{
+		Messages: []Message{UserMessage{Content: []UserContent{TextContent{Text: "hi"}}}},
+		ProviderOptions: ProviderOptions{"openai": map[string]any{
 			"logprobs":    true,
 			"topLogprobs": 5,
-		},
+		}},
 	})
-	if body["logprobs"] != true {
-		t.Errorf("logprobs: %v", body["logprobs"])
+	if err != nil {
+		t.Fatalf("DoGenerate: %v", err)
+	}
+	body := decodeRequestBody(t, result.Request.Body)
+	if _, has := body["logprobs"]; has {
+		t.Errorf("boolean logprobs must not be sent on Responses API: %v", body["logprobs"])
 	}
 	if v, ok := body["top_logprobs"].(float64); !ok || v != 5 {
 		t.Errorf("top_logprobs: %v", body["top_logprobs"])

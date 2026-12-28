@@ -106,12 +106,13 @@ func TestResponsesSystemMessageModeSystem(t *testing.T) {
 }
 
 // TestResponsesSystemMessageModeDeveloper verifies the "developer" mode
-// appends to body["instructions"].
+// emits a developer-role input item without duplicating into instructions.
 func TestResponsesSystemMessageModeDeveloper(t *testing.T) {
 	respBody := `{"id":"r","created_at":1,"model":"gpt-4o","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
 	f := &recordingFetcher{responses: []*http.Response{response(200, respBody)}}
 	p := newOpenAIForTest(f, "https://example.test/v1")
 	result, err := p.Responses("gpt-4o").DoGenerate(context.Background(), ResponsesGenerateOptions{
+		Instructions: "be brief",
 		Messages: []Message{
 			SystemMessage{Content: "be brief"},
 		},
@@ -121,11 +122,16 @@ func TestResponsesSystemMessageModeDeveloper(t *testing.T) {
 		t.Fatalf("DoGenerate: %v", err)
 	}
 	body := decodeRequestBody(t, result.Request.Body)
-	// Two systemMessageMode=developer code paths can each append, so just
-	// verify the developer instructions are present.
-	got, _ := body["instructions"].(string)
-	if !strings.Contains(got, "be brief") {
-		t.Errorf("instructions should contain 'be brief': %q", got)
+	if got, _ := body["instructions"].(string); got != "be brief" {
+		t.Errorf("instructions must not be overwritten by system messages: %q", got)
+	}
+	input, ok := body["input"].([]any)
+	if !ok || len(input) != 1 {
+		t.Fatalf("input: %v", body["input"])
+	}
+	first, _ := input[0].(map[string]any)
+	if first["role"] != "developer" || first["content"] != "be brief" {
+		t.Errorf("developer input item = %v", first)
 	}
 }
 
@@ -194,14 +200,17 @@ func TestResponsesToolMessageShellOutput(t *testing.T) {
 					ToolResultContent: openaicompatible.ToolResultContent{
 						ToolCallID: "c1",
 						Output: openaicompatible.ToolResultOutput{
-							Type:  "json",
-							Value: map[string]any{"stdout": "ok", "stderr": "", "outcome": map[string]any{"type": "exit", "exit_code": 0}},
+							Type: "json",
+							Value: map[string]any{
+								"output": []any{map[string]any{"stdout": "ok", "stderr": "", "outcome": map[string]any{"type": "exit", "exitCode": 0}}},
+							},
 						},
 					},
 					ToolName: "shell",
 				},
 			}},
 		},
+		Tools: []Tool{{Type: "provider", ID: "openai.shell"}},
 	})
 	if err != nil {
 		t.Fatalf("DoGenerate: %v", err)
@@ -235,12 +244,13 @@ func TestResponsesToolMessageApplyPatchOutput(t *testing.T) {
 				ToolResultContent{
 					ToolResultContent: openaicompatible.ToolResultContent{
 						ToolCallID: "c1",
-						Output:     openaicompatible.ToolResultOutput{Type: "text", Value: "ok"},
+						Output:     openaicompatible.ToolResultOutput{Type: "json", Value: map[string]any{"status": "completed", "output": "ok"}},
 					},
 					ToolName: "apply_patch",
 				},
 			}},
 		},
+		Tools: []Tool{{Type: "provider", ID: "openai.apply_patch"}},
 	})
 	if err != nil {
 		t.Fatalf("DoGenerate: %v", err)
@@ -268,12 +278,13 @@ func TestResponsesToolMessageLocalShellOutput(t *testing.T) {
 				ToolResultContent{
 					ToolResultContent: openaicompatible.ToolResultContent{
 						ToolCallID: "c1",
-						Output:     openaicompatible.ToolResultOutput{Type: "text", Value: "ok"},
+						Output:     openaicompatible.ToolResultOutput{Type: "json", Value: map[string]any{"output": "ok"}},
 					},
 					ToolName: "local_shell",
 				},
 			}},
 		},
+		Tools: []Tool{{Type: "provider", ID: "openai.local_shell"}},
 	})
 	if err != nil {
 		t.Fatalf("DoGenerate: %v", err)

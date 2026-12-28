@@ -8,16 +8,14 @@ import (
 )
 
 // runResponsesStreamSSE drives a list of raw SSE event JSON bodies
-// through the openaiResponsesModel streaming path and returns the
-// resulting StreamParts in order. Tests that exercise store-related
-// behavior use the model's `store` field directly.
-func runResponsesStreamSSE(t *testing.T, m *openaiResponsesModel, events []string) []StreamPart {
+// through processResponsesEvent with the given per-stream store value
+// and returns the resulting StreamParts in order.
+func runResponsesStreamSSE(t *testing.T, m *openaiResponsesModel, store *bool, events []string) []StreamPart {
 	t.Helper()
-	// The test runs processResponsesEvent directly (synchronously)
-	// rather than through a goroutine.
 	parts := make(chan StreamPart, 128)
 	sresp := &StreamResponse{}
 	state := newResponsesStreamState()
+	state.store = store
 	for _, raw := range events {
 		var ev responsesStreamEvent
 		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
@@ -37,13 +35,13 @@ func runResponsesStreamSSE(t *testing.T, m *openaiResponsesModel, events []strin
 // that with store=true, a reasoning_summary_part.done event emits a
 // StreamReasoningEnd for that part.
 func TestResponsesSummaryPartDoneConcludesImmediatelyStoreTrue(t *testing.T) {
-	m := &openaiResponsesModel{modelID: "gpt-4o", store: boolPtr(true)}
+	m := &openaiResponsesModel{modelID: "gpt-4o"}
 	events := []string{
 		`{"type":"response.output_item.added","item":{"type":"reasoning","id":"r1"}}`,
 		`{"type":"response.reasoning_summary_text.delta","item_id":"r1","summary_index":0,"delta":"hmm"}`,
 		`{"type":"response.reasoning_summary_part.done","item_id":"r1","summary_index":0}`,
 	}
-	parts := runResponsesStreamSSE(t, m, events)
+	parts := runResponsesStreamSSE(t, m, boolPtr(true), events)
 	endCount := 0
 	for _, p := range parts {
 		if e, ok := p.(StreamReasoningEnd); ok && e.ID == "r1" {
@@ -59,14 +57,14 @@ func TestResponsesSummaryPartDoneConcludesImmediatelyStoreTrue(t *testing.T) {
 // store=false, the done event sets can-conclude (does not emit End).
 // End is emitted when the next summary part starts (or on item done).
 func TestResponsesSummaryPartDoneDeferredStoreFalse(t *testing.T) {
-	m := &openaiResponsesModel{modelID: "gpt-4o", store: boolPtr(false)}
+	m := &openaiResponsesModel{modelID: "gpt-4o"}
 	events := []string{
 		`{"type":"response.output_item.added","item":{"type":"reasoning","id":"r1"}}`,
 		`{"type":"response.reasoning_summary_text.delta","item_id":"r1","summary_index":0,"delta":"thinking"}`,
 		`{"type":"response.reasoning_summary_part.done","item_id":"r1","summary_index":0}`,
 		`{"type":"response.reasoning_summary_part.added","summary_index":1,"item_id":"r1"}`,
 	}
-	parts := runResponsesStreamSSE(t, m, events)
+	parts := runResponsesStreamSSE(t, m, boolPtr(false), events)
 	found := false
 	for _, p := range parts {
 		if e, ok := p.(StreamReasoningEnd); ok && e.ID == "r1" {
@@ -79,14 +77,11 @@ func TestResponsesSummaryPartDoneDeferredStoreFalse(t *testing.T) {
 }
 
 // TestResponsesSummaryPartAddedConcludesAllCanConclude verifies that
-// a new summary part with index > 0 concludes ALL outstanding
-// can-conclude parts.
+// concludeCanConcludeReasoning flushes outstanding can-conclude parts.
 func TestResponsesSummaryPartAddedConcludesAllCanConclude(t *testing.T) {
-	// Two reasoning items, both with can-conclude set.
 	state := newResponsesStreamState()
 	parts := make(chan StreamPart, 64)
 	concludeCanConcludeReasoning(parts, state) // no-op
-	// Manually set up state with two can-conclude accumulators
 	state.reasoning["r1"] = &responsesReasonAccum{id: "r1", canConclude: true}
 	state.reasoning["r2"] = &responsesReasonAccum{id: "r2", canConclude: true}
 	concludeCanConcludeReasoning(parts, state)
@@ -105,12 +100,12 @@ func TestResponsesSummaryPartAddedConcludesAllCanConclude(t *testing.T) {
 // TestResponsesItemDoneConcludesReasoning verifies that the
 // output_item.done for a reasoning item emits a StreamReasoningEnd.
 func TestResponsesItemDoneConcludesReasoning(t *testing.T) {
-	m := &openaiResponsesModel{modelID: "gpt-4o", store: boolPtr(true)}
+	m := &openaiResponsesModel{modelID: "gpt-4o"}
 	events := []string{
 		`{"type":"response.output_item.added","item":{"type":"reasoning","id":"r1"}}`,
 		`{"type":"response.output_item.done","item":{"type":"reasoning","id":"r1"}}`,
 	}
-	parts := runResponsesStreamSSE(t, m, events)
+	parts := runResponsesStreamSSE(t, m, boolPtr(true), events)
 	found := false
 	for _, p := range parts {
 		if e, ok := p.(StreamReasoningEnd); ok && e.ID == "r1" {
@@ -122,18 +117,22 @@ func TestResponsesItemDoneConcludesReasoning(t *testing.T) {
 	}
 }
 
-// TestResponsesDoStreamCapturesStore verifies that DoStream sets the
-// model's store field, used by streaming event handlers.
+// TestResponsesDoStreamCapturesStore verifies that DoStream does not store
+// per-call state on the shared model (m.store stays nil) and passes Store
+// per stream through opts.
 func TestResponsesDoStreamCapturesStore(t *testing.T) {
-	respBody := `{"id":"r","created_at":1,"model":"gpt-4o","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
-	f := &recordingFetcher{responses: []*http.Response{response(200, respBody)}}
+	sseBody := "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\ndata: [DONE]\n\n"
+	f := &recordingFetcher{responses: []*http.Response{
+		response(200, sseBody),
+		response(200, sseBody),
+	}}
 	p := newOpenAIForTest(f, "https://example.test/v1")
 	m := p.Responses("gpt-4o").(*openaiResponsesModel)
 	if m.store != nil {
-		t.Errorf("store should be nil before DoStream, got: %v", *m.store)
+		t.Fatalf("store should be nil on model before DoStream, got: %v", *m.store)
 	}
 	storeFalse := false
-	_, err := m.DoStream(context.Background(), ResponsesStreamOptions{
+	res, err := m.DoStream(context.Background(), ResponsesStreamOptions{
 		ResponsesGenerateOptions: ResponsesGenerateOptions{
 			Messages: []Message{UserMessage{Content: []UserContent{TextContent{Text: "hi"}}}},
 			Store:    &storeFalse,
@@ -142,7 +141,9 @@ func TestResponsesDoStreamCapturesStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DoStream: %v", err)
 	}
-	if m.store == nil || *m.store != false {
-		t.Errorf("store not captured, got: %v", m.store)
+	for range res.Stream {
+	}
+	if m.store != nil {
+		t.Errorf("DoStream must not mutate model.store (shared race): %v", *m.store)
 	}
 }

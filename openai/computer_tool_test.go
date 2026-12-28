@@ -91,8 +91,8 @@ func TestResponsesComputerCallDecode(t *testing.T) {
 	if call.ToolCallID != "call_1" {
 		t.Errorf("call id: %q", call.ToolCallID)
 	}
-	if !call.ProviderExecuted {
-		t.Error("computer call should be provider-executed")
+	if call.ProviderExecuted {
+		t.Error("computer call with call_id should be client-executed")
 	}
 	var input map[string]any
 	if err := json.Unmarshal(call.Input, &input); err != nil {

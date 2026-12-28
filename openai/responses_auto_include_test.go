@@ -80,14 +80,14 @@ func TestResponsesAutoIncludeCodeInterpreter(t *testing.T) {
 	}
 }
 
-// TestResponsesAutoIncludeReasoningEncrypted verifies that store=false
-// triggers "reasoning.encrypted_content" auto-include.
+// TestResponsesAutoIncludeReasoningEncrypted verifies that store=false on a
+// reasoning model triggers "reasoning.encrypted_content" auto-include.
 func TestResponsesAutoIncludeReasoningEncrypted(t *testing.T) {
-	respBody := `{"id":"r","created_at":1,"model":"gpt-4o","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+	respBody := `{"id":"r","created_at":1,"model":"gpt-5","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
 	f := &recordingFetcher{responses: []*http.Response{response(200, respBody)}}
 	p := newOpenAIForTest(f, "https://example.test/v1")
 	storeFalse := false
-	result, err := p.Responses("gpt-4o").DoGenerate(context.Background(), ResponsesGenerateOptions{
+	result, err := p.Responses("gpt-5").DoGenerate(context.Background(), ResponsesGenerateOptions{
 		Messages: []Message{UserMessage{Content: []UserContent{TextContent{Text: "hi"}}}},
 		Store:    &storeFalse,
 	})

@@ -114,6 +114,7 @@ func TestResponsesStreamAnnotationAdded(t *testing.T) {
 	m := &openaiResponsesModel{modelID: "gpt-4o"}
 	parts := driveResponsesEvents(t, m, []string{
 		`{"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","id":"cit-1","url":"https://x.test","title":"X"}}`,
+		`{"type":"response.completed","response":{"status":"completed"}}`,
 	})
 	if len(parts) != 1 {
 		t.Fatalf("parts: %d", len(parts))
