@@ -175,8 +175,9 @@ result, err := client.Generate(ctx, llm.GenerateOptions{
 
 Provider behavior:
 
-- Anthropic maps neutral reasoning to per-request `ThinkingConfig`; exact budgets
-  are supported, and Anthropic adds the thinking budget to `MaxTokens`.
+- Anthropic forwards neutral `ReasoningOptions` to `anthropic.ReasoningOptions`
+  for capability-aware provider resolution (adaptive effort, budget mapping, and
+  capability fallbacks); Anthropic adds enabled thinking budgets to `MaxTokens`.
 - Google maps neutral effort to Gemini thinking; exact neutral budgets are not
   mapped by the neutral adapter, so use `ProviderOptions["google"].thinkingConfig`
   for provider-specific Gemini budgets.

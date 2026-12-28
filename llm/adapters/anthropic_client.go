@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"reflect"
 
 	anthropicsdk "github.com/shepard-labs/go-ai-sdk/anthropic"
 	"github.com/shepard-labs/go-ai-sdk/llm"
@@ -33,6 +32,12 @@ const (
 	AnthropicModelClaudeSonnet5 = anthropicsdk.ModelClaudeSonnet5
 	// AnthropicModelClaudeOpus5 is the Claude Opus 5 model identifier.
 	AnthropicModelClaudeOpus5 = anthropicsdk.ModelClaudeOpus5
+	// AnthropicModelClaudeFable52 is the Claude Fable 5.2 model identifier.
+	AnthropicModelClaudeFable52 = anthropicsdk.ModelClaudeFable52
+	// AnthropicModelClaudeOpus56 is the Claude Opus 5.6 model identifier.
+	AnthropicModelClaudeOpus56 = anthropicsdk.ModelClaudeOpus56
+	// AnthropicModelClaudeSonnet56 is the Claude Sonnet 5.6 model identifier.
+	AnthropicModelClaudeSonnet56 = anthropicsdk.ModelClaudeSonnet56
 )
 
 // NewAnthropicAdapter wraps an existing Anthropic language model as a Client.
@@ -150,7 +155,7 @@ func (a *AnthropicAdapter) Stream(ctx context.Context, opts GenerateOptions) (<-
 	if err != nil {
 		return nil, err
 	}
-	sdkOpts, _, err := toAnthropicOptions(opts)
+	sdkOpts, optWarnings, err := toAnthropicOptions(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -161,10 +166,18 @@ func (a *AnthropicAdapter) Stream(ctx context.Context, opts GenerateOptions) (<-
 	out := make(chan StreamPart)
 	go func() {
 		defer close(out)
+		for _, w := range optWarnings {
+			select {
+			case out <- StreamWarning{Warning: w}:
+			case <-ctx.Done():
+				return
+			}
+		}
 		parts := result.Parts
 		if parts == nil {
 			parts = result.Stream
 		}
+		var mapper anthropicStreamMapper
 		for {
 			select {
 			case <-ctx.Done():
@@ -172,9 +185,12 @@ func (a *AnthropicAdapter) Stream(ctx context.Context, opts GenerateOptions) (<-
 				return
 			case part, ok := <-parts:
 				if !ok {
+					for _, mapped := range mapper.flushRemaining() {
+						out <- fillStreamMetadataModelID(mapped, effectiveModelID)
+					}
 					return
 				}
-				for _, mapped := range mapAnthropicStreamPart(part) {
+				for _, mapped := range mapper.mapPart(part) {
 					out <- fillStreamMetadataModelID(mapped, effectiveModelID)
 				}
 			}
@@ -185,7 +201,7 @@ func (a *AnthropicAdapter) Stream(ctx context.Context, opts GenerateOptions) (<-
 
 // mapAnthropicStreamPart converts an anthropicsdk.StreamPart to zero or more
 // neutral StreamParts. Returns nil for parts with no neutral equivalent
-// (StreamStart, StreamToolResult, StreamSource). spec §1.1
+// (StreamStart, StreamToolResult, StreamSource, StreamPing). spec §1.1
 func mapAnthropicStreamPart(part anthropicsdk.StreamPart) []StreamPart {
 	switch p := part.(type) {
 	case anthropicsdk.StreamResponseMetadata:
@@ -225,10 +241,118 @@ func mapAnthropicStreamPart(part anthropicsdk.StreamPart) []StreamPart {
 	case anthropicsdk.StreamError:
 		return []StreamPart{StreamError{Err: p.Err}}
 	case anthropicsdk.StreamRaw:
+		if w, ok := p.Event.(anthropicsdk.Warning); ok {
+			return []StreamPart{StreamWarning{Warning: Warning{Code: w.Type, Message: w.Message, Provider: "anthropic"}}}
+		}
 		return []StreamPart{StreamRaw{Bytes: nil}}
+	case anthropicsdk.StreamPing:
+		// Transport-only keepalive with no content, usage, or finish reason.
+		// The neutral llm stream vocabulary has no ping part (and IncludePings
+		// defaults to false on the provider), so deliberately drop it even when
+		// a caller opted into pings on a preconfigured provider model. spec §1.1
+		return nil
 	default:
 		return nil
 	}
+}
+
+// anthropicPendingTool buffers a streamed tool input block until the provider's
+// StreamToolCall supplies the real ToolCallID and final input (or the block ends
+// without a StreamToolCall, as for input_json blocks).
+type anthropicPendingTool struct {
+	id     string
+	name   string
+	deltas []string
+}
+
+// anthropicStreamMapper correlates provider tool input events (whose IDs are
+// content-block indices on normal streams) with StreamToolCall (which carries the
+// real ToolCallID and final parsed input). Holding start/deltas until the block
+// resolves lets the adapter emit one consistent tool block keyed by ToolCallID
+// with a single StreamToolInputEnd that CollectStream finalizes directly.
+type anthropicStreamMapper struct {
+	tools        map[string]*anthropicPendingTool
+	order        []string
+	pendingEndID string
+}
+
+func (m *anthropicStreamMapper) mapPart(part anthropicsdk.StreamPart) []StreamPart {
+	var out []StreamPart
+	if m.pendingEndID != "" {
+		if call, ok := part.(anthropicsdk.StreamToolCall); ok {
+			out = append(out, m.flushTool(m.pendingEndID, &call.ToolCallContent)...)
+			m.pendingEndID = ""
+			return out
+		}
+		out = append(out, m.flushTool(m.pendingEndID, nil)...)
+		m.pendingEndID = ""
+	}
+
+	switch p := part.(type) {
+	case anthropicsdk.StreamToolInputStart:
+		if m.tools == nil {
+			m.tools = make(map[string]*anthropicPendingTool)
+		}
+		m.tools[p.ID] = &anthropicPendingTool{id: p.ID, name: p.ToolName}
+		m.order = append(m.order, p.ID)
+		return out
+	case anthropicsdk.StreamToolInputDelta:
+		if t, ok := m.tools[p.ID]; ok {
+			t.deltas = append(t.deltas, anthropicToolInputDeltaText(p.Delta))
+			return out
+		}
+	case anthropicsdk.StreamToolInputEnd:
+		if _, ok := m.tools[p.ID]; ok {
+			m.pendingEndID = p.ID
+			return out
+		}
+	case anthropicsdk.StreamFinish, anthropicsdk.StreamError:
+		out = append(out, m.flushRemaining()...)
+	}
+	return append(out, mapAnthropicStreamPart(part)...)
+}
+
+func (m *anthropicStreamMapper) flushTool(blockID string, call *anthropicsdk.ToolCallContent) []StreamPart {
+	t, ok := m.tools[blockID]
+	if !ok {
+		return nil
+	}
+	delete(m.tools, blockID)
+	id, name := t.id, t.name
+	if call != nil {
+		if call.ToolCallID != "" {
+			id = call.ToolCallID
+		}
+		if call.ToolName != "" {
+			name = call.ToolName
+		}
+	}
+	out := make([]StreamPart, 0, len(t.deltas)+2)
+	out = append(out, StreamToolCallStart{ID: id, Name: name})
+	for _, d := range t.deltas {
+		out = append(out, StreamToolInputDelta{ID: id, JSON: d})
+	}
+	end := StreamToolInputEnd{ID: id}
+	if call != nil {
+		end.Input = cloneRawMessage(call.Input)
+	}
+	out = append(out, end)
+	return out
+}
+
+func (m *anthropicStreamMapper) flushRemaining() []StreamPart {
+	var out []StreamPart
+	if m.pendingEndID != "" {
+		out = append(out, m.flushTool(m.pendingEndID, nil)...)
+		m.pendingEndID = ""
+	}
+	for _, id := range m.order {
+		if _, ok := m.tools[id]; ok {
+			out = append(out, m.flushTool(id, nil)...)
+		}
+	}
+	m.order = nil
+	return out
 }
 
 // anthropicProviderMetadata wraps anthropic provider metadata under the
@@ -289,13 +413,35 @@ func toAnthropicOptions(opts GenerateOptions) (anthropicsdk.GenerateOptions, []W
 	sdkOpts.StopSequences = opts.Stop
 	sdkOpts.Seed = opts.Seed
 	if opts.Reasoning != nil {
-		thinking, err := anthropicThinkingFromReasoning(opts.Reasoning)
-		if err != nil {
-			return anthropicsdk.GenerateOptions{}, nil, err
+		// Pass validated reasoning fields through to the provider so model-aware
+		// resolution runs (adaptive effort, round-down, between_tools fallback,
+		// budget mapping) without leaking rejected values under warn policy.
+		// The provider gives explicit Thinking precedence over Reasoning.
+		var effort anthropicsdk.ReasoningEffort
+		switch opts.Reasoning.Effort {
+		case "", llm.ReasoningNone, llm.ReasoningMinimal, llm.ReasoningLow, llm.ReasoningMedium, llm.ReasoningHigh, llm.ReasoningXHigh:
+			effort = anthropicsdk.ReasoningEffort(opts.Reasoning.Effort)
 		}
-		if thinking != nil && !setAnthropicThinking(&sdkOpts, thinking) {
-			if err := unsupportedFeature(opts.UnsupportedFeaturePolicy, "anthropic", "reasoning", "per-request thinking requires a newer Anthropic SDK dependency", &warnings); err != nil {
-				return anthropicsdk.GenerateOptions{}, nil, err
+		var budget *int
+		if opts.Reasoning.BudgetTokens != nil {
+			switch {
+			case *opts.Reasoning.BudgetTokens > 0 && effort != anthropicsdk.ReasoningNone:
+				budget = new(*opts.Reasoning.BudgetTokens)
+			case *opts.Reasoning.BudgetTokens == 0:
+				// A zero budget is valid per validateReasoning (default budget),
+				// but anthropic.ReasoningOptions treats non-nil budgets < 1024 as
+				// request-construction errors and would override effort. Omit it.
+				warnings = append(warnings, Warning{
+					Code:     "unsupported_feature",
+					Message:  "reasoning_budget: budgetTokens of 0 is omitted; specify a budget of at least 1024 tokens or leave budgetTokens unset for model defaults",
+					Provider: "anthropic",
+				})
+			}
+		}
+		if effort != "" || budget != nil {
+			sdkOpts.Reasoning = &anthropicsdk.ReasoningOptions{
+				Effort:       effort,
+				BudgetTokens: budget,
 			}
 		}
 	}
@@ -327,52 +473,6 @@ func toAnthropicOptions(opts GenerateOptions) (anthropicsdk.GenerateOptions, []W
 	}
 
 	return sdkOpts, warnings, nil
-}
-
-func setAnthropicThinking(opts *anthropicsdk.GenerateOptions, thinking *anthropicsdk.ThinkingConfig) bool {
-	if opts == nil || thinking == nil {
-		return false
-	}
-	field := reflect.ValueOf(opts).Elem().FieldByName("Thinking")
-	if !field.IsValid() || !field.CanSet() || field.Type() != reflect.TypeOf(thinking) {
-		return false
-	}
-	field.Set(reflect.ValueOf(thinking))
-	return true
-}
-
-func anthropicThinkingFromReasoning(reasoning *llm.ReasoningOptions) (*anthropicsdk.ThinkingConfig, error) {
-	if reasoning == nil {
-		return nil, nil
-	}
-	if reasoning.Effort == "" && reasoning.BudgetTokens == nil {
-		return nil, nil
-	}
-	if reasoning.Effort == llm.ReasoningNone {
-		return &anthropicsdk.ThinkingConfig{Type: anthropicsdk.ThinkingTypeDisabled}, nil
-	}
-	budget := anthropicReasoningBudget(reasoning.Effort)
-	if reasoning.BudgetTokens != nil {
-		budget = *reasoning.BudgetTokens
-	}
-	return &anthropicsdk.ThinkingConfig{Type: anthropicsdk.ThinkingTypeEnabled, BudgetTokens: budget}, nil
-}
-
-func anthropicReasoningBudget(effort llm.ReasoningEffort) int {
-	switch effort {
-	case llm.ReasoningMinimal:
-		return 1024
-	case llm.ReasoningLow:
-		return 2048
-	case llm.ReasoningMedium, "":
-		return 4096
-	case llm.ReasoningHigh:
-		return 8192
-	case llm.ReasoningXHigh:
-		return 16384
-	default:
-		return 4096
-	}
 }
 
 // toAnthropicToolChoice maps a neutral ToolChoice to the Anthropic SDK form.
@@ -550,6 +650,8 @@ func fromAnthropicFinishReason(reason anthropicsdk.FinishReason) FinishReason {
 		return FinishReason{Unified: FinishReasonLength, Raw: raw}
 	case anthropicsdk.FinishReasonContentFilter:
 		return FinishReason{Unified: FinishReasonContentFilter, Raw: raw}
+	case anthropicsdk.FinishReasonOther, anthropicsdk.FinishReasonInterrupted:
+		return FinishReason{Unified: FinishReasonOther, Raw: raw}
 	case anthropicsdk.FinishReasonError:
 		return FinishReason{Unified: FinishReasonError, Raw: raw}
 	default:
