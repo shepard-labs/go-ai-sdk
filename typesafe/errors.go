@@ -9,7 +9,8 @@ import (
 )
 
 // ErrMissingAPIKey is reported by Provider.Err and DoDecide when neither an
-// explicit API key nor TYPESAFE_AI_API_KEY is configured.
+// explicit API key, APIKeyResolver, nor TYPESAFE_AI_API_KEY is configured, or
+// when APIKeyResolver returns an empty or whitespace-only key.
 var ErrMissingAPIKey = errors.New("typesafe: API key is required")
 
 // APICallError reports a failed TypeSafe API call.

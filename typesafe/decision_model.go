@@ -35,15 +35,18 @@ func (m *decisionModel) DoDecide(ctx context.Context, opts DecisionCallOptions) 
 	p := m.provider
 
 	hasBox := false
-	for id, q := range opts.Questions {
+	for _, id := range slices.Sorted(maps.Keys(opts.Questions)) {
+		q := opts.Questions[id]
 		if isNilQuestion(q) {
 			return nil, &InvalidArgumentError{Argument: "questions." + id, Message: "TypeSafe questions must be non-nil."}
 		}
-		if c, ok := asChoice(q); ok && len(c.Criteria) > 255 {
-			return nil, &InvalidArgumentError{Argument: "questions." + id + ".criteria", Message: "TypeSafe Choice questions support at most 255 options."}
+		if c, ok := asChoice(q); ok && (len(c.Criteria) == 0 || len(c.Criteria) > 255) {
+			return nil, &InvalidArgumentError{Argument: "questions." + id + ".criteria", Message: "TypeSafe Choice questions require 1 to 255 options."}
 		}
-		if s, ok := asScore(q); ok && len(s.Criteria) > 10 {
-			return nil, &InvalidArgumentError{Argument: "questions." + id + ".criteria", Message: "TypeSafe Score questions support at most 10 levels."}
+		if s, ok := asScore(q); ok {
+			if len(s.Criteria) == 0 || len(s.Criteria) > 10 || hasNullScoreLevel(s.Criteria) {
+				return nil, &InvalidArgumentError{Argument: "questions." + id + ".criteria", Message: "TypeSafe Score questions require 1 to 10 non-null levels."}
+			}
 		}
 		if _, ok := asBox(q); ok {
 			hasBox = true
@@ -52,6 +55,12 @@ func (m *decisionModel) DoDecide(ctx context.Context, opts DecisionCallOptions) 
 
 	longContext := false
 	var warnings []Warning
+	if opts.MaxOutputTokens != nil {
+		warnings = append(warnings, Warning{Type: WarningTypeUnsupported, Feature: "maxOutputTokens"})
+	}
+	if opts.Reasoning != nil {
+		warnings = append(warnings, Warning{Type: WarningTypeUnsupported, Feature: "reasoning"})
+	}
 	if ts, ok := opts.ProviderOptions["typesafe"]; ok {
 		for _, key := range slices.Sorted(maps.Keys(ts)) {
 			if key == "longContext" {
@@ -81,30 +90,9 @@ func (m *decisionModel) DoDecide(ctx context.Context, opts DecisionCallOptions) 
 		return nil, &InvalidArgumentError{Argument: "questions", Message: err.Error()}
 	}
 
-	key := p.apiKey()
-	if key == "" {
-		return nil, ErrMissingAPIKey
-	}
-	headers := http.Header{}
-	headers.Set("Authorization", "Bearer "+key)
-	for k, values := range p.headers {
-		headers.Del(k)
-		for _, v := range values {
-			headers.Add(k, v)
-		}
-	}
-	headers.Set("User-Agent", "ai-sdk-go/typesafe/"+Version)
-	if len(images) > 0 || hasBox {
-		headers.Set("TypeSafe-Danger-Zone-Images", "true")
-	}
-	if longContext {
-		headers.Set("TypeSafe-Danger-Zone-Long-Context", "true")
-	}
-	for k, values := range opts.Headers {
-		headers.Del(k)
-		for _, v := range values {
-			headers.Add(k, v)
-		}
+	headers, err := p.buildHeaders(ctx, opts.Headers, len(images) > 0 || hasBox, longContext)
+	if err != nil {
+		return nil, err
 	}
 
 	result, err := p.executeDecision(ctx, reqBody, images, headers)
@@ -121,6 +109,7 @@ func (m *decisionModel) DoDecide(ctx context.Context, opts DecisionCallOptions) 
 	}
 	answers := make(map[string]Answer, len(wire.Answers))
 	confidence := map[string]float64{}
+	legend := map[string]map[string]any{}
 	for id, raw := range wire.Answers {
 		decoded, err := decodeAnswer(raw)
 		if err != nil {
@@ -129,6 +118,9 @@ func (m *decisionModel) DoDecide(ctx context.Context, opts DecisionCallOptions) 
 		answers[id] = decoded.answer
 		if decoded.confidence != nil {
 			confidence[id] = *decoded.confidence
+		}
+		if decoded.legend != nil {
+			legend[id] = decoded.legend
 		}
 	}
 	modelID := m.modelID
@@ -145,7 +137,7 @@ func (m *decisionModel) DoDecide(ctx context.Context, opts DecisionCallOptions) 
 		Rounding: Rounding{ProbabilityDecimals: 2, ScoreDecimals: 2},
 		Warnings: warnings,
 		ProviderMetadata: map[string]map[string]any{
-			"typesafe": {"confidence": confidence},
+			"typesafe": {"confidence": confidence, "legend": legend},
 		},
 		Response: Response{ModelID: modelID, Headers: result.headers, Body: json.RawMessage(bytes.Clone(result.body))},
 	}, nil
@@ -248,7 +240,10 @@ func (p *typeSafeProvider) buildState(state []StatePart) (json.RawMessage, map[s
 	}
 
 	if len(outParts) == 1 && outParts[0].isJSON {
-		return outParts[0].raw, assets, images, nil
+		trimmed := bytes.TrimSpace(outParts[0].raw)
+		if len(trimmed) > 0 && (trimmed[0] == '"' || trimmed[0] == '{' || trimmed[0] == '[') {
+			return outParts[0].raw, assets, images, nil
+		}
 	}
 	var sb strings.Builder
 	for i, part := range outParts {
@@ -364,4 +359,83 @@ func asBox(q Question) (BoxQuestion, bool) {
 		}
 	}
 	return BoxQuestion{}, false
+}
+
+// hasNullScoreLevel reports whether any score level is nil or marshals to JSON
+// null. Deferred Input marshal errors are not treated as null so they surface
+// when marshaling the request.
+func hasNullScoreLevel(criteria []*Input) bool {
+	for _, level := range criteria {
+		if level == nil {
+			return true
+		}
+		raw, err := level.MarshalJSON()
+		if err == nil && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildHeaders constructs the request headers for a decision call, resolving
+// credentials and applying provider, SDK, and per-call headers in precedence
+// order.
+func (p *typeSafeProvider) buildHeaders(ctx context.Context, callHeaders http.Header, hasImages, longContext bool) (http.Header, error) {
+	headers := http.Header{}
+	if p.apiKeyResolver == nil {
+		key := p.apiKey()
+		if key == "" {
+			return nil, ErrMissingAPIKey
+		}
+		headers.Set("Authorization", "Bearer "+key)
+	}
+	mergeHeaders(headers, p.headers)
+	if p.apiKeyResolver != nil && !hasAuthorizationHeader(p.headers) && !hasAuthorizationHeader(callHeaders) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		key, err := p.apiKeyResolver(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("typesafe: API key resolver: %w", err)
+		}
+		if strings.TrimSpace(key) == "" {
+			return nil, fmt.Errorf("%w: API key resolver returned empty key", ErrMissingAPIKey)
+		}
+		headers.Set("Authorization", "Bearer "+key)
+	}
+	headers.Set("User-Agent", "ai-sdk-go/typesafe/"+Version)
+	if hasImages {
+		headers.Set("TypeSafe-Danger-Zone-Images", "true")
+	}
+	if longContext {
+		headers.Set("TypeSafe-Danger-Zone-Long-Context", "true")
+	}
+	mergeHeaders(headers, callHeaders)
+	return headers, nil
+}
+
+// mergeHeaders copies all non-empty header entries from src into dst, replacing
+// any existing values for each copied key. Entries with empty or nil slices
+// are skipped so they do not delete existing headers.
+func mergeHeaders(dst, src http.Header) {
+	for k, values := range src {
+		if len(values) == 0 {
+			continue
+		}
+		dst.Del(k)
+		for _, v := range values {
+			dst.Add(k, v)
+		}
+	}
+}
+
+// hasAuthorizationHeader reports whether h contains an Authorization header
+// with at least one value (case-insensitive).
+func hasAuthorizationHeader(h http.Header) bool {
+	for k, values := range h {
+		if strings.EqualFold(k, "Authorization") && len(values) > 0 {
+			return true
+		}
+	}
+	return false
 }

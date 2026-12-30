@@ -153,6 +153,7 @@ func readLimited(r io.Reader, limit int64) ([]byte, bool, error) {
 type decodedAnswer struct {
 	answer     Answer
 	confidence *float64
+	legend     map[string]any
 }
 
 func decodeAnswer(raw json.RawMessage) (decodedAnswer, error) {
@@ -184,6 +185,7 @@ func decodeAnswer(raw json.RawMessage) (decodedAnswer, error) {
 			Score         *float64           `json:"score"`
 			Probabilities map[string]float64 `json:"probabilities"`
 			Confidence    *float64           `json:"confidence"`
+			Legend        map[string]any     `json:"legend"`
 		}
 		if err := json.Unmarshal(raw, &a); err != nil {
 			return invalid("malformed score answer: " + err.Error())
@@ -191,7 +193,11 @@ func decodeAnswer(raw json.RawMessage) (decodedAnswer, error) {
 		if a.Score == nil || a.Probabilities == nil {
 			return invalid("score answer is missing score or probabilities")
 		}
-		return decodedAnswer{answer: ScoreAnswer{Score: *a.Score, Probabilities: a.Probabilities}, confidence: a.Confidence}, nil
+		return decodedAnswer{
+			answer:     ScoreAnswer{Score: *a.Score, Probabilities: a.Probabilities},
+			confidence: a.Confidence,
+			legend:     a.Legend,
+		}, nil
 	case "box":
 		var a struct {
 			Box *struct {

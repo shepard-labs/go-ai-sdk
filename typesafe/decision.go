@@ -47,6 +47,12 @@ func NullInput() Input {
 	return Input{raw: json.RawMessage("null")}
 }
 
+// IsZero reports whether i is the zero-value Input (no value and no deferred
+// marshal error). NullInput() is not zero; it represents an explicit JSON null.
+func (i Input) IsZero() bool {
+	return len(i.raw) == 0 && i.err == nil
+}
+
 func (i Input) MarshalJSON() ([]byte, error) {
 	if i.err != nil {
 		return nil, i.err
@@ -71,7 +77,7 @@ type Question interface {
 }
 
 // ChoiceQuestion picks one named option. Criteria maps option names to
-// optional structured descriptions; at most 255 options.
+// optional structured descriptions; 1 to 255 options.
 type ChoiceQuestion struct {
 	Instructions *Input
 	Criteria     map[string]*Input
@@ -87,7 +93,7 @@ func (q ChoiceQuestion) MarshalJSON() ([]byte, error) {
 	}{Type: "choice", Instructions: q.Instructions, Criteria: q.Criteria})
 }
 
-// ScoreQuestion rates state on ordered levels; at most 10 levels.
+// ScoreQuestion rates state on ordered levels; 1 to 10 non-null levels.
 type ScoreQuestion struct {
 	Instructions *Input
 	Criteria     []*Input
@@ -110,7 +116,8 @@ type BooleanCriteria struct {
 }
 
 // BooleanQuestion asks a yes/no question. It is sent to the API as type
-// "noul" and answered with P(true).
+// "noul" and answered with P(true). Instructions and Criteria are optional
+// and may be omitted or explicit null.
 type BooleanQuestion struct {
 	Instructions *Input
 	Criteria     *BooleanCriteria
@@ -126,9 +133,9 @@ func (q BooleanQuestion) MarshalJSON() ([]byte, error) {
 	}{Type: "noul", Instructions: q.Instructions, Criteria: q.Criteria})
 }
 
-// BoxQuestion locates a region in an image. It is sent to the API as exactly
-// {"type":"box","instructions":...} and enables the images danger-zone
-// header.
+// BoxQuestion locates a region in an image and enables the images danger-zone
+// header. Instructions are optional: the zero-value Input omits "instructions",
+// while NullInput() sends explicit "instructions":null.
 type BoxQuestion struct {
 	Instructions Input
 }
@@ -138,7 +145,7 @@ func (q BoxQuestion) sealedQuestion() {}
 func (q BoxQuestion) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Type         string `json:"type"`
-		Instructions Input  `json:"instructions"`
+		Instructions Input  `json:"instructions,omitzero"`
 	}{Type: "box", Instructions: q.Instructions})
 }
 
@@ -155,9 +162,10 @@ type TextStatePart struct {
 
 func (TextStatePart) sealedStatePart() {}
 
-// JSONStatePart holds raw JSON. A state consisting of exactly one JSON part
-// is sent as that JSON value; otherwise JSON parts are compact-encoded and
-// joined with text parts using "\n".
+// JSONStatePart holds raw JSON. A state consisting of exactly one JSON string,
+// object, or array part is sent as that JSON value; primitive JSON values
+// (null, booleans, numbers) and multi-part states are compact-encoded and
+// joined with text parts using "\n" as a JSON string.
 type JSONStatePart struct {
 	Value json.RawMessage
 }
@@ -233,10 +241,33 @@ type Box struct {
 	Right  float64
 }
 
+// DecisionProviderOptions provides typed configuration for the "typesafe"
+// provider options namespace.
+type DecisionProviderOptions struct {
+	LongContext *bool
+}
+
+// ProviderOptions converts typed options into the namespaced map accepted by
+// DecisionCallOptions.ProviderOptions.
+func (o DecisionProviderOptions) ProviderOptions() map[string]map[string]any {
+	if o.LongContext == nil {
+		return nil
+	}
+	return map[string]map[string]any{
+		"typesafe": {"longContext": *o.LongContext},
+	}
+}
+
 // DecisionCallOptions configures one DoDecide call.
 type DecisionCallOptions struct {
 	State     []StatePart
 	Questions map[string]Question
+	// MaxOutputTokens is accepted for call-option parity; TypeSafe decision
+	// models do not support it and emit an unsupported warning when set.
+	MaxOutputTokens *int
+	// Reasoning is accepted for call-option parity; TypeSafe decision models
+	// do not support it and emit an unsupported warning when set.
+	Reasoning *string
 	// Headers override provider headers for this call.
 	Headers http.Header
 	// ProviderOptions carries the "typesafe" namespace; the only supported
@@ -269,8 +300,9 @@ type DecisionResult struct {
 	Usage    *Usage
 	Rounding Rounding
 	Warnings []Warning
-	// ProviderMetadata["typesafe"]["confidence"] maps question IDs to the
-	// API's per-answer confidence (boolean answers have no entry).
+	// ProviderMetadata["typesafe"] carries per-answer API metadata:
+	//   - "confidence" (map[string]float64): per-answer confidence (boolean answers have no entry).
+	//   - "legend" (map[string]map[string]any): per-question score level legends, keyed by question ID.
 	ProviderMetadata map[string]map[string]any
 	Response         Response
 }

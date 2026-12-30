@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -182,6 +183,20 @@ func TestDoDecidePreservesNativeResult(t *testing.T) {
 	}
 	if !reflect.DeepEqual(confidence, map[string]float64{"department": 1, "severity": 0.64}) {
 		t.Fatalf("confidence = %v", confidence)
+	}
+	legend, ok := result.ProviderMetadata["typesafe"]["legend"].(map[string]map[string]any)
+	if !ok {
+		t.Fatalf("legend metadata = %#v", result.ProviderMetadata)
+	}
+	wantLegend := map[string]map[string]any{
+		"severity": {
+			"0": map[string]any{"meaning": "Cosmetic; functionality works"},
+			"1": "Functionality impaired; workaround exists",
+			"2": "Blocking; no workaround",
+		},
+	}
+	if !reflect.DeepEqual(legend, wantLegend) {
+		t.Fatalf("legend = %#v, want %#v", legend, wantLegend)
 	}
 	if result.Usage == nil || *result.Usage.InputTokens != 471 || *result.Usage.OutputTokens != 71 {
 		t.Fatalf("usage = %+v", result.Usage)
@@ -379,19 +394,36 @@ func TestDoDecideQuestionLimits(t *testing.T) {
 	scoreCriteria := func(n int) []*Input {
 		s := make([]*Input, n)
 		for i := range n {
-			s[i] = ptr(NullInput())
+			s[i] = new(StringInput(fmt.Sprintf("level %d", i)))
 		}
 		return s
 	}
 	for _, tc := range []struct {
-		name     string
-		question Question
-		wantErr  bool
+		name        string
+		question    Question
+		wantErr     bool
+		wantArg     string
+		wantMessage string
 	}{
-		{"choice 255", ChoiceQuestion{Instructions: ptr(StringInput("Pick")), Criteria: choiceCriteria(255)}, false},
-		{"choice 256", ChoiceQuestion{Instructions: ptr(StringInput("Pick")), Criteria: choiceCriteria(256)}, true},
-		{"score 10", ScoreQuestion{Instructions: ptr(StringInput("Rate")), Criteria: scoreCriteria(10)}, false},
-		{"score 11", ScoreQuestion{Instructions: ptr(StringInput("Rate")), Criteria: scoreCriteria(11)}, true},
+		{"choice 0 (empty map)", ChoiceQuestion{Instructions: new(StringInput("Pick")), Criteria: map[string]*Input{}}, true, "questions.question.criteria", "TypeSafe Choice questions require 1 to 255 options."},
+		{"choice 0 (nil map)", ChoiceQuestion{Instructions: new(StringInput("Pick")), Criteria: nil}, true, "questions.question.criteria", "TypeSafe Choice questions require 1 to 255 options."},
+		{"choice 1", ChoiceQuestion{Instructions: new(StringInput("Pick")), Criteria: choiceCriteria(1)}, false, "", ""},
+		{"choice 255", ChoiceQuestion{Instructions: new(StringInput("Pick")), Criteria: choiceCriteria(255)}, false, "", ""},
+		{"choice 256", ChoiceQuestion{Instructions: new(StringInput("Pick")), Criteria: choiceCriteria(256)}, true, "questions.question.criteria", "TypeSafe Choice questions require 1 to 255 options."},
+		{"score 0 (empty slice)", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: []*Input{}}, true, "questions.question.criteria", "TypeSafe Score questions require 1 to 10 non-null levels."},
+		{"score 0 (nil slice)", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: nil}, true, "questions.question.criteria", "TypeSafe Score questions require 1 to 10 non-null levels."},
+		{"score 1", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: scoreCriteria(1)}, false, "", ""},
+		{"score 10", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: scoreCriteria(10)}, false, "", ""},
+		{"score 11", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: scoreCriteria(11)}, true, "questions.question.criteria", "TypeSafe Score questions require 1 to 10 non-null levels."},
+		{"score nil level", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: []*Input{new(StringInput("low")), nil}}, true, "questions.question.criteria", "TypeSafe Score questions require 1 to 10 non-null levels."},
+		{"score NullInput level", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: []*Input{new(NullInput())}}, true, "questions.question.criteria", "TypeSafe Score questions require 1 to 10 non-null levels."},
+		{"score zero Input level", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: []*Input{new(Input{})}}, true, "questions.question.criteria", "TypeSafe Score questions require 1 to 10 non-null levels."},
+		{"score raw null level", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: []*Input{new(RawInput(json.RawMessage(" null ")))}}, true, "questions.question.criteria", "TypeSafe Score questions require 1 to 10 non-null levels."},
+		{"score string literal null accepted", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: []*Input{new(StringInput("null"))}}, false, "", ""},
+		{"pointer choice 0 (empty map)", &ChoiceQuestion{Instructions: new(StringInput("Pick")), Criteria: map[string]*Input{}}, true, "questions.question.criteria", "TypeSafe Choice questions require 1 to 255 options."},
+		{"pointer score 0 (empty slice)", &ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: []*Input{}}, true, "questions.question.criteria", "TypeSafe Score questions require 1 to 10 non-null levels."},
+		{"pointer score null level", &ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: []*Input{new(NullInput())}}, true, "questions.question.criteria", "TypeSafe Score questions require 1 to 10 non-null levels."},
+		{"score deferred marshal error not misclassified as null", ScoreQuestion{Instructions: new(StringInput("Rate")), Criteria: []*Input{new(JSONInput(make(chan int)))}}, true, "questions", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rc := newFixtureRecorder(t)
@@ -402,10 +434,15 @@ func TestDoDecideQuestionLimits(t *testing.T) {
 			}
 			_, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), opts)
 			if tc.wantErr {
-				if iaErr, ok := errors.AsType[*InvalidArgumentError](err); !ok {
+				iaErr, ok := errors.AsType[*InvalidArgumentError](err)
+				if !ok {
 					t.Fatalf("err = %v (%T)", err, err)
-				} else if iaErr.Argument != "questions.question.criteria" {
-					t.Fatalf("argument = %q", iaErr.Argument)
+				}
+				if iaErr.Argument != tc.wantArg {
+					t.Fatalf("argument = %q, want %q", iaErr.Argument, tc.wantArg)
+				}
+				if tc.wantMessage != "" && iaErr.Message != tc.wantMessage {
+					t.Fatalf("message = %q, want %q", iaErr.Message, tc.wantMessage)
 				}
 			} else if err != nil {
 				t.Fatal(err)
@@ -418,6 +455,32 @@ func TestDoDecideQuestionLimits(t *testing.T) {
 				t.Fatalf("requests = %d, want %d", len(rc.requests), wantRequests)
 			}
 		})
+	}
+}
+
+func TestDoDecideQuestionValidationDeterministicOrder(t *testing.T) {
+	for range 20 {
+		rc := newFixtureRecorder(t)
+		p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+		opts := DecisionCallOptions{
+			State: []StatePart{TextStatePart{Text: "test"}},
+			Questions: map[string]Question{
+				"zeta":  ChoiceQuestion{Criteria: map[string]*Input{}},
+				"alpha": ScoreQuestion{Criteria: nil},
+				"mid":   (*ChoiceQuestion)(nil),
+			},
+		}
+		_, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), opts)
+		iaErr, ok := errors.AsType[*InvalidArgumentError](err)
+		if !ok {
+			t.Fatalf("err = %v (%T), want *InvalidArgumentError", err, err)
+		}
+		if iaErr.Argument != "questions.alpha.criteria" {
+			t.Fatalf("argument = %q, want questions.alpha.criteria", iaErr.Argument)
+		}
+		if len(rc.requests) != 0 {
+			t.Fatalf("requests = %d, want 0", len(rc.requests))
+		}
 	}
 }
 
@@ -537,6 +600,10 @@ func TestDoDecideNullOptionalMetadata(t *testing.T) {
 	if !ok || len(confidence) != 0 {
 		t.Fatalf("confidence = %#v, want empty map", result.ProviderMetadata)
 	}
+	legend, ok := result.ProviderMetadata["typesafe"]["legend"].(map[string]map[string]any)
+	if !ok || len(legend) != 0 {
+		t.Fatalf("legend = %#v, want empty map", result.ProviderMetadata)
+	}
 }
 
 func TestDoDecideContextCancellation(t *testing.T) {
@@ -593,8 +660,12 @@ func TestDoDecideStateTextAndJSONJoin(t *testing.T) {
 
 func TestDoDecideSingleJSONStatePassthrough(t *testing.T) {
 	for _, value := range []string{
+		`"plain string"`,
+		`  "padded string"  `,
 		`{"nested":{"amount":49},"history":["refund"]}`,
+		`  {"a":1}  `,
 		`[1,null]`,
+		`  [1, 2]  `,
 	} {
 		rc := newFixtureRecorder(t)
 		p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
@@ -612,8 +683,309 @@ func TestDoDecideSingleJSONStatePassthrough(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(body["state"], want) {
-			t.Fatalf("state = %v, want %v", body["state"], want)
+			t.Fatalf("state = %#v, want %#v", body["state"], want)
 		}
+	}
+}
+
+func TestDoDecidePrimitiveJSONStateSerializedAsString(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"null", "null"},
+		{"true", "true"},
+		{"false", "false"},
+		{"0", "0"},
+		{"42", "42"},
+		{" 42 ", "42"},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			rc := newFixtureRecorder(t)
+			p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+			opts := fixtureOptions()
+			opts.State = []StatePart{JSONStatePart{Value: json.RawMessage(tc.raw)}}
+			if _, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), opts); err != nil {
+				t.Fatal(err)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rc.requests[0].Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := body["state"].(string)
+			if !ok {
+				t.Fatalf("state = %#v (%T), want string %q", body["state"], body["state"], tc.want)
+			}
+			if got != tc.want {
+				t.Fatalf("state = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"42", "42"},
+		{"-3.14", "-3.14"},
+	} {
+		t.Run("with suppressed image/"+tc.raw, func(t *testing.T) {
+			rc := newFixtureRecorder(t)
+			p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+			opts := fixtureOptions()
+			opts.State = []StatePart{
+				JSONStatePart{Value: json.RawMessage(tc.raw)},
+				FileStatePart{MediaType: "image/png", Data: []byte{1, 2, 3}, Reference: "[img]", InsertReference: new(false)},
+			}
+			if _, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), opts); err != nil {
+				t.Fatal(err)
+			}
+			body := multipartBody(t, rc.requests[0])
+			got, ok := body["state"].(string)
+			if !ok {
+				t.Fatalf("state = %#v (%T), want string %q", body["state"], body["state"], tc.want)
+			}
+			if got != tc.want {
+				t.Fatalf("state = %q, want %q", got, tc.want)
+			}
+			assets, ok := body["assets"].(map[string]any)
+			if !ok {
+				t.Fatalf("assets = %#v, want map", body["assets"])
+			}
+			if _, ok := assets["[img]"]; !ok {
+				t.Fatalf("assets missing [img]: %#v", assets)
+			}
+		})
+	}
+}
+
+func TestDoDecideScoreLegendMetadata(t *testing.T) {
+	t.Run("structured legend", func(t *testing.T) {
+		rc := &recorder{respond: func(*http.Request) *http.Response {
+			return jsonResponse(200, `{"model":"jev-1.16.0","answers":{"quality":{"type":"score","score":1.5,"probabilities":{"0":0.1,"1":0.4,"2":0.5},"confidence":0.8,"legend":{"0":"Poor","1":["Acceptable","Needs polish"],"2":{"meaning":"Excellent","tags":["ship"]}}}}}`)
+		}}
+		p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+		result, err := p.DecisionModel("jev-1.16.0").DoDecide(t.Context(), fixtureOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		legend, ok := result.ProviderMetadata["typesafe"]["legend"].(map[string]map[string]any)
+		if !ok {
+			t.Fatalf("legend metadata = %#v", result.ProviderMetadata)
+		}
+		want := map[string]map[string]any{
+			"quality": {
+				"0": "Poor",
+				"1": []any{"Acceptable", "Needs polish"},
+				"2": map[string]any{"meaning": "Excellent", "tags": []any{"ship"}},
+			},
+		}
+		if !reflect.DeepEqual(legend, want) {
+			t.Fatalf("legend = %#v, want %#v", legend, want)
+		}
+	})
+
+	t.Run("empty object legend preserved", func(t *testing.T) {
+		rc := &recorder{respond: func(*http.Request) *http.Response {
+			return jsonResponse(200, `{"model":"jev-1.16.0","answers":{"quality":{"type":"score","score":1.0,"probabilities":{"0":0.5,"1":0.5},"legend":{}}}}`)
+		}}
+		p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+		result, err := p.DecisionModel("jev-1.16.0").DoDecide(t.Context(), fixtureOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		legend, ok := result.ProviderMetadata["typesafe"]["legend"].(map[string]map[string]any)
+		if !ok {
+			t.Fatalf("legend metadata = %#v", result.ProviderMetadata)
+		}
+		entry, exists := legend["quality"]
+		if !exists || entry == nil || len(entry) != 0 {
+			t.Fatalf("legend = %#v, want non-nil empty map for quality", legend)
+		}
+	})
+
+	t.Run("mixed answers with legend, null, and absent", func(t *testing.T) {
+		rc := &recorder{respond: func(*http.Request) *http.Response {
+			return jsonResponse(200, `{"model":"jev-1.16.0","answers":{`+
+				`"withLegend":{"type":"score","score":1.0,"probabilities":{"0":0.2,"1":0.8},"legend":{"0":"Low","1":"High"}},`+
+				`"nullLegend":{"type":"score","score":0.5,"probabilities":{"0":0.5,"1":0.5},"legend":null},`+
+				`"absentLegend":{"type":"score","score":0.0,"probabilities":{"0":1.0,"1":0.0}}`+
+				`}}`)
+		}}
+		p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+		result, err := p.DecisionModel("jev-1.16.0").DoDecide(t.Context(), fixtureOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		legend, ok := result.ProviderMetadata["typesafe"]["legend"].(map[string]map[string]any)
+		if !ok {
+			t.Fatalf("legend metadata = %#v", result.ProviderMetadata)
+		}
+		want := map[string]map[string]any{
+			"withLegend": {"0": "Low", "1": "High"},
+		}
+		if !reflect.DeepEqual(legend, want) {
+			t.Fatalf("legend = %#v, want %#v", legend, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"null legend", `{"model":"jev-1.16.0","answers":{"quality":{"type":"score","score":1.0,"probabilities":{"0":0.5,"1":0.5},"legend":null}}}`},
+		{"absent legend", `{"model":"jev-1.16.0","answers":{"quality":{"type":"score","score":1.0,"probabilities":{"0":0.5,"1":0.5}}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := &recorder{respond: func(*http.Request) *http.Response {
+				return jsonResponse(200, tc.body)
+			}}
+			p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+			result, err := p.DecisionModel("jev-1.16.0").DoDecide(t.Context(), fixtureOptions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			legend, ok := result.ProviderMetadata["typesafe"]["legend"].(map[string]map[string]any)
+			if !ok || len(legend) != 0 {
+				t.Fatalf("legend = %#v, want empty map", result.ProviderMetadata)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		legend string
+	}{
+		{"string legend", `"invalid"`},
+		{"array legend", `["a","b"]`},
+		{"number legend", `42`},
+		{"bool legend", `true`},
+	} {
+		t.Run("invalid "+tc.name, func(t *testing.T) {
+			rc := &recorder{respond: func(*http.Request) *http.Response {
+				return jsonResponse(200, `{"model":"jev-1.16.0","answers":{"quality":{"type":"score","score":1.0,"probabilities":{"0":0.5,"1":0.5},"legend":`+tc.legend+`}}}`)
+			}}
+			p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+			_, err := p.DecisionModel("jev-1.16.0").DoDecide(t.Context(), fixtureOptions())
+			if _, ok := errors.AsType[*InvalidResponseDataError](err); !ok {
+				t.Fatalf("err = %v (%T), want *InvalidResponseDataError", err, err)
+			}
+		})
+	}
+}
+
+func TestDoDecideMaxOutputTokensAndReasoningWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		maxOutputTokens *int
+		reasoning       *string
+		providerOptions map[string]map[string]any
+		wantWarnings    []Warning
+	}{
+		{
+			name:            "maxOutputTokens only",
+			maxOutputTokens: new(128),
+			wantWarnings:    []Warning{{Type: WarningTypeUnsupported, Feature: "maxOutputTokens"}},
+		},
+		{
+			name:         "reasoning only",
+			reasoning:    new("high"),
+			wantWarnings: []Warning{{Type: WarningTypeUnsupported, Feature: "reasoning"}},
+		},
+		{
+			name:            "zero-value pointers trigger warnings",
+			maxOutputTokens: new(0),
+			reasoning:       new(""),
+			wantWarnings: []Warning{
+				{Type: WarningTypeUnsupported, Feature: "maxOutputTokens"},
+				{Type: WarningTypeUnsupported, Feature: "reasoning"},
+			},
+		},
+		{
+			name:            "combined with unknown providerOptions",
+			maxOutputTokens: new(256),
+			reasoning:       new("medium"),
+			providerOptions: map[string]map[string]any{"typesafe": {"temperature": 0.5}},
+			wantWarnings: []Warning{
+				{Type: WarningTypeUnsupported, Feature: "maxOutputTokens"},
+				{Type: WarningTypeUnsupported, Feature: "reasoning"},
+				{Type: WarningTypeUnsupported, Feature: "providerOptions.typesafe.temperature"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := newFixtureRecorder(t)
+			p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+			opts := fixtureOptions()
+			opts.MaxOutputTokens = tc.maxOutputTokens
+			opts.Reasoning = tc.reasoning
+			opts.ProviderOptions = tc.providerOptions
+			result, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(result.Warnings, tc.wantWarnings) {
+				t.Fatalf("warnings = %+v, want %+v", result.Warnings, tc.wantWarnings)
+			}
+			requireJSONEqual(t, readFixture(t, "decision-request.json"), rc.requests[0].Body)
+		})
+	}
+}
+
+func TestDecisionProviderOptions(t *testing.T) {
+	if got := (DecisionProviderOptions{}).ProviderOptions(); got != nil {
+		t.Fatalf("zero DecisionProviderOptions = %#v, want nil", got)
+	}
+	for _, v := range []bool{true, false} {
+		got := (DecisionProviderOptions{LongContext: new(v)}).ProviderOptions()
+		want := map[string]map[string]any{"typesafe": {"longContext": v}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("LongContext=%v: got %#v, want %#v", v, got, want)
+		}
+	}
+
+	rc := newFixtureRecorder(t)
+	p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+	opts := fixtureOptions()
+	opts.ProviderOptions = DecisionProviderOptions{LongContext: new(true)}.ProviderOptions()
+	result, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rc.requests[0].Header.Get("TypeSafe-Danger-Zone-Long-Context"); got != "true" {
+		t.Fatalf("long-context header = %q, want true", got)
+	}
+	if len(result.Warnings) != 0 {
+		t.Fatalf("warnings = %+v, want none", result.Warnings)
+	}
+}
+
+func TestDoDecideModelIDPassthrough(t *testing.T) {
+	for _, modelID := range []string{"jev-1.13.0", "jev-1.14.0", "jev-1.16.0", "jev-latest", "jev-preview"} {
+		t.Run(modelID, func(t *testing.T) {
+			rc := &recorder{respond: func(*http.Request) *http.Response {
+				return jsonResponse(200, `{"model":"`+modelID+`","answers":{"configured":{"type":"noul","noul":1}}}`)
+			}}
+			p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+			model := p.DecisionModel(modelID)
+			if model.ModelID() != modelID {
+				t.Fatalf("ModelID() = %q, want %q", model.ModelID(), modelID)
+			}
+			result, err := model.DoDecide(t.Context(), minimalOptions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rc.requests[0].Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body["model"] != modelID {
+				t.Fatalf("request model = %v, want %q", body["model"], modelID)
+			}
+			if result.Response.ModelID != modelID {
+				t.Fatalf("response model = %q, want %q", result.Response.ModelID, modelID)
+			}
+		})
 	}
 }
 

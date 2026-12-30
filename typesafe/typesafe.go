@@ -1,6 +1,7 @@
 package typesafe
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -30,6 +31,12 @@ type ProviderSettings struct {
 	// APIKey overrides the TYPESAFE_AI_API_KEY environment variable. When
 	// empty, the environment variable is read lazily per request.
 	APIKey string
+	// APIKeyResolver, when set, is called before each request to resolve
+	// the API key (supporting async credential lookup and key rotation),
+	// overriding static APIKey and TYPESAFE_AI_API_KEY. An explicit
+	// Authorization header in Headers or per-call DecisionCallOptions.Headers
+	// takes precedence and bypasses the resolver.
+	APIKeyResolver func(ctx context.Context) (string, error)
 	// Headers are sent with every request and may override Authorization.
 	Headers http.Header
 	// Fetch executes HTTP requests. Defaults to a tuned http.Client.
@@ -52,13 +59,14 @@ type Provider interface {
 	LanguageModel(modelID string) (any, error)
 	EmbeddingModel(modelID string) (any, error)
 	ImageModel(modelID string) (any, error)
-	// Err reports ErrMissingAPIKey when no API key is configured.
+	// Err reports ErrMissingAPIKey when no API key or APIKeyResolver is configured.
 	Err() error
 }
 
 type typeSafeProvider struct {
 	baseURL                                     string
 	explicitAPIKey                              string
+	apiKeyResolver                              func(ctx context.Context) (string, error)
 	headers                                     http.Header
 	fetch                                       Fetcher
 	generateID                                  func() string
@@ -79,6 +87,7 @@ func CreateTypeSafeAI(settings ProviderSettings) Provider {
 	p := &typeSafeProvider{
 		baseURL:               base,
 		explicitAPIKey:        settings.APIKey,
+		apiKeyResolver:        settings.APIKeyResolver,
 		headers:               cloneHeader(settings.Headers),
 		fetch:                 settings.Fetch,
 		generateID:            settings.GenerateID,
@@ -118,6 +127,9 @@ func (p *typeSafeProvider) ImageModel(modelID string) (any, error) {
 }
 
 func (p *typeSafeProvider) Err() error {
+	if p.apiKeyResolver != nil {
+		return nil
+	}
 	if p.apiKey() == "" {
 		return ErrMissingAPIKey
 	}

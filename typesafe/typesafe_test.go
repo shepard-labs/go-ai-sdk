@@ -1,9 +1,12 @@
 package typesafe
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -175,4 +178,295 @@ func TestProviderMissingAPIKey(t *testing.T) {
 	if len(rc.requests) != 0 {
 		t.Fatalf("requests = %d, want 0", len(rc.requests))
 	}
+}
+
+func TestProviderAPIKeyResolver(t *testing.T) {
+	t.Run("rotates per request and works without static key", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "")
+		rc := &recorder{respond: func(*http.Request) *http.Response {
+			return jsonResponse(200, minimalResponse)
+		}}
+		calls := 0
+		p := CreateTypeSafeAI(ProviderSettings{
+			Fetch: rc,
+			APIKeyResolver: func(ctx context.Context) (string, error) {
+				calls++
+				return fmt.Sprintf("rotated-key-%d", calls), nil
+			},
+		})
+		if err := p.Err(); err != nil {
+			t.Fatalf("Err() = %v, want nil", err)
+		}
+		model := p.DecisionModel("jev-latest")
+		for i := 1; i <= 2; i++ {
+			if _, err := model.DoDecide(t.Context(), minimalOptions); err != nil {
+				t.Fatalf("call %d: %v", i, err)
+			}
+			want := fmt.Sprintf("Bearer rotated-key-%d", i)
+			if got := rc.requests[i-1].Header.Get("Authorization"); got != want {
+				t.Fatalf("call %d authorization = %q, want %q", i, got, want)
+			}
+		}
+		if calls != 2 {
+			t.Fatalf("resolver calls = %d, want 2", calls)
+		}
+	})
+
+	t.Run("overrides static APIKey and env", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "env-key")
+		rc := &recorder{respond: func(*http.Request) *http.Response {
+			return jsonResponse(200, minimalResponse)
+		}}
+		p := CreateTypeSafeAI(ProviderSettings{
+			APIKey: "static-key",
+			Fetch:  rc,
+			APIKeyResolver: func(context.Context) (string, error) {
+				return "resolved-key", nil
+			},
+		})
+		if _, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), minimalOptions); err != nil {
+			t.Fatal(err)
+		}
+		if got := rc.requests[0].Header.Get("Authorization"); got != "Bearer resolved-key" {
+			t.Fatalf("authorization = %q, want Bearer resolved-key", got)
+		}
+	})
+
+	t.Run("propagates resolver error before HTTP", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "")
+		rc := &recorder{respond: func(*http.Request) *http.Response {
+			return jsonResponse(200, minimalResponse)
+		}}
+		sentinel := errors.New("vault unavailable")
+		p := CreateTypeSafeAI(ProviderSettings{
+			Fetch: rc,
+			APIKeyResolver: func(context.Context) (string, error) {
+				return "", sentinel
+			},
+		})
+		_, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), minimalOptions)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("err = %v, want wrapped %v", err, sentinel)
+		}
+		if len(rc.requests) != 0 {
+			t.Fatalf("requests = %d, want 0", len(rc.requests))
+		}
+	})
+
+	t.Run("short-circuits pre-canceled context before calling resolver", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "")
+		rc := &recorder{respond: func(*http.Request) *http.Response {
+			return jsonResponse(200, minimalResponse)
+		}}
+		resolverCalls := 0
+		p := CreateTypeSafeAI(ProviderSettings{
+			Fetch: rc,
+			APIKeyResolver: func(ctx context.Context) (string, error) {
+				resolverCalls++
+				return "should-not-be-called", nil
+			},
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := p.DecisionModel("jev-latest").DoDecide(ctx, minimalOptions)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if resolverCalls != 0 {
+			t.Fatalf("resolverCalls = %d, want 0", resolverCalls)
+		}
+		if len(rc.requests) != 0 {
+			t.Fatalf("requests = %d, want 0", len(rc.requests))
+		}
+	})
+
+	t.Run("propagates in-flight context cancellation from resolver before HTTP", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "")
+		rc := &recorder{respond: func(*http.Request) *http.Response {
+			return jsonResponse(200, minimalResponse)
+		}}
+		ctx, cancel := context.WithCancel(t.Context())
+		resolverCalls := 0
+		p := CreateTypeSafeAI(ProviderSettings{
+			Fetch: rc,
+			APIKeyResolver: func(ctx context.Context) (string, error) {
+				resolverCalls++
+				cancel()
+				return "", ctx.Err()
+			},
+		})
+		_, err := p.DecisionModel("jev-latest").DoDecide(ctx, minimalOptions)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if resolverCalls != 1 {
+			t.Fatalf("resolverCalls = %d, want 1", resolverCalls)
+		}
+		if len(rc.requests) != 0 {
+			t.Fatalf("requests = %d, want 0", len(rc.requests))
+		}
+	})
+
+	t.Run("empty or whitespace resolved key returns ErrMissingAPIKey", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "")
+		for _, empty := range []string{"", "   \t\n"} {
+			rc := &recorder{respond: func(*http.Request) *http.Response {
+				return jsonResponse(200, minimalResponse)
+			}}
+			p := CreateTypeSafeAI(ProviderSettings{
+				Fetch: rc,
+				APIKeyResolver: func(context.Context) (string, error) {
+					return empty, nil
+				},
+			})
+			_, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), minimalOptions)
+			if !errors.Is(err, ErrMissingAPIKey) {
+				t.Fatalf("key %q: err = %v, want ErrMissingAPIKey", empty, err)
+			}
+			if len(rc.requests) != 0 {
+				t.Fatalf("key %q: requests = %d, want 0", empty, len(rc.requests))
+			}
+		}
+	})
+
+	t.Run("explicit provider Authorization header bypasses resolver", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "")
+		for _, headerKey := range []string{"Authorization", "authorization"} {
+			rc := &recorder{respond: func(*http.Request) *http.Response {
+				return jsonResponse(200, minimalResponse)
+			}}
+			calls := 0
+			p := CreateTypeSafeAI(ProviderSettings{
+				Fetch:   rc,
+				Headers: http.Header{headerKey: {"Bearer provider-auth"}},
+				APIKeyResolver: func(context.Context) (string, error) {
+					calls++
+					return "should-not-be-used", nil
+				},
+			})
+			if _, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), minimalOptions); err != nil {
+				t.Fatalf("headerKey %q: %v", headerKey, err)
+			}
+			if calls != 0 {
+				t.Fatalf("headerKey %q: resolver calls = %d, want 0", headerKey, calls)
+			}
+			if got := rc.requests[0].Header.Get("Authorization"); got != "Bearer provider-auth" {
+				t.Fatalf("headerKey %q: authorization = %q", headerKey, got)
+			}
+		}
+	})
+
+	t.Run("explicit per-call Authorization header bypasses resolver", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "")
+		for _, headerKey := range []string{"Authorization", "authorization"} {
+			rc := &recorder{respond: func(*http.Request) *http.Response {
+				return jsonResponse(200, minimalResponse)
+			}}
+			calls := 0
+			p := CreateTypeSafeAI(ProviderSettings{
+				Fetch: rc,
+				APIKeyResolver: func(context.Context) (string, error) {
+					calls++
+					return "should-not-be-used", nil
+				},
+			})
+			opts := minimalOptions
+			opts.Headers = http.Header{headerKey: {"Bearer call-auth"}}
+			if _, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), opts); err != nil {
+				t.Fatalf("headerKey %q: %v", headerKey, err)
+			}
+			if calls != 0 {
+				t.Fatalf("headerKey %q: resolver calls = %d, want 0", headerKey, calls)
+			}
+			if got := rc.requests[0].Header.Get("Authorization"); got != "Bearer call-auth" {
+				t.Fatalf("headerKey %q: authorization = %q", headerKey, got)
+			}
+		}
+	})
+
+	t.Run("empty or whitespace Authorization header value bypasses resolver", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "")
+		for _, tc := range []struct {
+			name   string
+			values []string
+		}{
+			{"empty string", []string{""}},
+			{"whitespace", []string{"   "}},
+		} {
+			for _, scope := range []string{"provider", "per-call"} {
+				t.Run(scope+"/"+tc.name, func(t *testing.T) {
+					rc := &recorder{respond: func(*http.Request) *http.Response {
+						return jsonResponse(200, minimalResponse)
+					}}
+					calls := 0
+					settings := ProviderSettings{
+						Fetch: rc,
+						APIKeyResolver: func(context.Context) (string, error) {
+							calls++
+							return "should-not-be-used", nil
+						},
+					}
+					opts := minimalOptions
+					if scope == "provider" {
+						settings.Headers = http.Header{"Authorization": tc.values}
+					} else {
+						opts.Headers = http.Header{"Authorization": tc.values}
+					}
+					p := CreateTypeSafeAI(settings)
+					if _, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), opts); err != nil {
+						t.Fatal(err)
+					}
+					if calls != 0 {
+						t.Fatalf("resolver calls = %d, want 0", calls)
+					}
+					if got := rc.requests[0].Header.Values("Authorization"); !slices.Equal(got, tc.values) {
+						t.Fatalf("Authorization values = %q, want %q", got, tc.values)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("nil or empty-slice Authorization header preserves resolved auth", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "")
+		for _, tc := range []struct {
+			name   string
+			values []string
+		}{
+			{"nil slice", nil},
+			{"empty slice", []string{}},
+		} {
+			for _, scope := range []string{"provider", "per-call"} {
+				t.Run(scope+"/"+tc.name, func(t *testing.T) {
+					rc := &recorder{respond: func(*http.Request) *http.Response {
+						return jsonResponse(200, minimalResponse)
+					}}
+					calls := 0
+					settings := ProviderSettings{
+						Fetch: rc,
+						APIKeyResolver: func(context.Context) (string, error) {
+							calls++
+							return "resolved-key", nil
+						},
+					}
+					opts := minimalOptions
+					if scope == "provider" {
+						settings.Headers = http.Header{"Authorization": tc.values}
+					} else {
+						opts.Headers = http.Header{"Authorization": tc.values}
+					}
+					p := CreateTypeSafeAI(settings)
+					if _, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), opts); err != nil {
+						t.Fatal(err)
+					}
+					if calls != 1 {
+						t.Fatalf("resolver calls = %d, want 1", calls)
+					}
+					if got := rc.requests[0].Header.Get("Authorization"); got != "Bearer resolved-key" {
+						t.Fatalf("Authorization = %q, want Bearer resolved-key", got)
+					}
+				})
+			}
+		}
+	})
 }

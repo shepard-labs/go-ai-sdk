@@ -554,3 +554,101 @@ func TestBoxQuestion(t *testing.T) {
 		})
 	}
 }
+
+func TestBoxQuestionOptionalAndNullInstructions(t *testing.T) {
+	if !(Input{}).IsZero() {
+		t.Fatal("zero Input.IsZero() = false, want true")
+	}
+	if !RawInput(nil).IsZero() {
+		t.Fatal("RawInput(nil).IsZero() = false, want true")
+	}
+	if NullInput().IsZero() {
+		t.Fatal("NullInput().IsZero() = true, want false")
+	}
+	if RawInput(json.RawMessage("null")).IsZero() {
+		t.Fatal("RawInput(null).IsZero() = true, want false")
+	}
+	if StringInput("").IsZero() {
+		t.Fatal("StringInput(\"\").IsZero() = true, want false")
+	}
+	if JSONInput(make(chan int)).IsZero() {
+		t.Fatal("JSONInput(error).IsZero() = true, want false")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		question BoxQuestion
+		wantJSON string
+	}{
+		{"omitted zero Input", BoxQuestion{}, `{"type":"box"}`},
+		{"omitted RawInput(nil)", BoxQuestion{Instructions: RawInput(nil)}, `{"type":"box"}`},
+		{"explicit NullInput", BoxQuestion{Instructions: NullInput()}, `{"type":"box","instructions":null}`},
+		{"explicit RawInput(null)", BoxQuestion{Instructions: RawInput(json.RawMessage("null"))}, `{"type":"box","instructions":null}`},
+		{"string Input", BoxQuestion{Instructions: StringInput("The mug")}, `{"type":"box","instructions":"The mug"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.question)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(raw) != tc.wantJSON {
+				t.Fatalf("MarshalJSON = %s, want %s", raw, tc.wantJSON)
+			}
+
+			rc := &recorder{respond: func(*http.Request) *http.Response {
+				return jsonResponse(200, `{"model":"jev-latest","answers":{"target":{"type":"box","box":{"top":0.1,"bottom":0.2,"left":0.3,"right":0.4},"confidence":0.9}}}`)
+			}}
+			p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+			_, err = p.DecisionModel("jev-latest").DoDecide(t.Context(), DecisionCallOptions{
+				State:     []StatePart{TextStatePart{Text: "A photo."}},
+				Questions: map[string]Question{"target": tc.question},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := rc.requests[0]
+			if got := req.Header.Get("TypeSafe-Danger-Zone-Images"); got != "true" {
+				t.Fatalf("images header = %q, want true", got)
+			}
+			var body struct {
+				Questions map[string]json.RawMessage `json:"questions"`
+			}
+			if err := json.Unmarshal(req.Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if string(body.Questions["target"]) != tc.wantJSON {
+				t.Fatalf("wire question = %s, want %s", body.Questions["target"], tc.wantJSON)
+			}
+		})
+	}
+
+	t.Run("deferred marshal error", func(t *testing.T) {
+		rc := imageRecorder(t)
+		p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+		_, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), DecisionCallOptions{
+			State:     []StatePart{TextStatePart{Text: "A photo."}},
+			Questions: map[string]Question{"target": BoxQuestion{Instructions: JSONInput(make(chan int))}},
+		})
+		if iaErr, ok := errors.AsType[*InvalidArgumentError](err); !ok || iaErr.Argument != "questions" {
+			t.Fatalf("err = %v (%T), want *InvalidArgumentError{Argument: questions}", err, err)
+		}
+		if len(rc.requests) != 0 {
+			t.Fatalf("requests = %d, want 0", len(rc.requests))
+		}
+	})
+
+	t.Run("invalid RawInput returns InvalidArgumentError before HTTP", func(t *testing.T) {
+		rc := imageRecorder(t)
+		p := CreateTypeSafeAI(ProviderSettings{APIKey: "test-api-key", Fetch: rc})
+		_, err := p.DecisionModel("jev-latest").DoDecide(t.Context(), DecisionCallOptions{
+			State:     []StatePart{TextStatePart{Text: "A photo."}},
+			Questions: map[string]Question{"target": BoxQuestion{Instructions: RawInput(json.RawMessage("invalid"))}},
+		})
+		if iaErr, ok := errors.AsType[*InvalidArgumentError](err); !ok || iaErr.Argument != "questions" {
+			t.Fatalf("err = %v (%T), want *InvalidArgumentError{Argument: questions}", err, err)
+		}
+		if len(rc.requests) != 0 {
+			t.Fatalf("requests = %d, want 0", len(rc.requests))
+		}
+	})
+}
