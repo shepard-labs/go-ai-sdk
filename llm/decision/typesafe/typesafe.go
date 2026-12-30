@@ -16,7 +16,9 @@ package typesafe
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 
 	"github.com/shepard-labs/go-ai-sdk/llm/decision"
 	typesafesdk "github.com/shepard-labs/go-ai-sdk/typesafe"
@@ -62,7 +64,8 @@ func (a *adapter) Decide(ctx context.Context, opts decision.CallOptions) (*decis
 	}
 
 	questions := make(map[string]typesafesdk.Question, len(opts.Questions))
-	for id, q := range opts.Questions {
+	for _, id := range slices.Sorted(maps.Keys(opts.Questions)) {
+		q := opts.Questions[id]
 		qtype, converted, err := convertQuestion(q)
 		if err != nil {
 			return nil, fmt.Errorf("decision: question %q: %w", id, err)
@@ -93,6 +96,8 @@ func (a *adapter) Decide(ctx context.Context, opts decision.CallOptions) (*decis
 	result, err := a.model.DoDecide(ctx, typesafesdk.DecisionCallOptions{
 		State:           state,
 		Questions:       questions,
+		MaxOutputTokens: opts.MaxOutputTokens,
+		Reasoning:       opts.Reasoning,
 		Headers:         headers,
 		ProviderOptions: map[string]map[string]any(opts.ProviderOptions),
 	})
@@ -151,6 +156,9 @@ func convertQuestion(q decision.Question) (decision.QuestionType, typesafesdk.Qu
 		}
 		return decision.QuestionTypeBoolean, typesafesdk.BooleanQuestion{Instructions: instructions, Criteria: criteria}, nil
 	case decision.BoxQuestion:
+		if q.Instructions.IsZero() {
+			return decision.QuestionTypeBox, typesafesdk.BoxQuestion{}, nil
+		}
 		raw, err := q.Instructions.MarshalJSON()
 		if err != nil {
 			return "", nil, err

@@ -56,6 +56,12 @@ func NullInput() Input {
 	return Input{raw: json.RawMessage("null")}
 }
 
+// IsZero reports whether i is the zero-value Input (no value and no deferred
+// marshal error). NullInput() is not zero; it represents an explicit JSON null.
+func (i Input) IsZero() bool {
+	return len(i.raw) == 0 && i.err == nil
+}
+
 func (i Input) MarshalJSON() ([]byte, error) {
 	if i.err != nil {
 		return nil, i.err
@@ -111,7 +117,9 @@ type BooleanQuestion struct {
 
 func (BooleanQuestion) sealedQuestion() {}
 
-// BoxQuestion locates a region in an image.
+// BoxQuestion locates a region in an image. Instructions are optional:
+// the zero-value Input omits instructions, while NullInput() sends an
+// explicit JSON null.
 type BoxQuestion struct {
 	Instructions Input
 }
@@ -210,6 +218,10 @@ type ProviderMetadata map[string]map[string]any
 type CallOptions struct {
 	State     []StatePart
 	Questions map[string]Question
+	// MaxOutputTokens caps output tokens when supported by the provider.
+	MaxOutputTokens *int
+	// Reasoning requests a reasoning level when supported by the provider.
+	Reasoning *string
 	// Headers override provider headers for this call.
 	Headers map[string]string
 	// ProviderOptions carries provider-namespaced options.

@@ -19,7 +19,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 
 	"github.com/shepard-labs/go-ai-sdk/llm/decision"
 	openaisdk "github.com/shepard-labs/go-ai-sdk/openai"
@@ -67,7 +69,8 @@ func (a *adapter) Decide(ctx context.Context, opts decision.CallOptions) (*decis
 	}
 
 	questions := make(map[string]openaisdk.DecisionQuestion, len(opts.Questions))
-	for id, q := range opts.Questions {
+	for _, id := range slices.Sorted(maps.Keys(opts.Questions)) {
+		q := opts.Questions[id]
 		qtype, converted, err := convertQuestion(q)
 		if err != nil {
 			return nil, fmt.Errorf("decision: question %q: %w", id, err)
@@ -98,6 +101,8 @@ func (a *adapter) Decide(ctx context.Context, opts decision.CallOptions) (*decis
 	result, err := a.model.DoDecide(ctx, openaisdk.DecisionCallOptions{
 		State:           state,
 		Questions:       questions,
+		MaxOutputTokens: opts.MaxOutputTokens,
+		Reasoning:       opts.Reasoning,
 		Headers:         headers,
 		ProviderOptions: openaisdk.ProviderOptions(opts.ProviderOptions),
 	})

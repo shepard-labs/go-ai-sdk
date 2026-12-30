@@ -167,6 +167,13 @@ func TestDecideCoreScenario(t *testing.T) {
 	if !reflect.DeepEqual(confidence, map[string]float64{"department": 1, "severity": 0.64}) {
 		t.Fatalf("confidence = %v", confidence)
 	}
+	legend, ok := result.ProviderMetadata["typesafe"]["legend"].(map[string]map[string]any)
+	if !ok {
+		t.Fatalf("legend metadata = %#v", result.ProviderMetadata)
+	}
+	if !reflect.DeepEqual(legend, map[string]map[string]any{}) {
+		t.Fatalf("legend = %v", legend)
+	}
 	if result.Usage == nil || *result.Usage.InputTokens != 471 || *result.Usage.OutputTokens != 71 {
 		t.Fatalf("usage = %+v", result.Usage)
 	}
@@ -365,6 +372,249 @@ func TestNewClientAPIKeyHandling(t *testing.T) {
 			t.Fatalf("supported = %v", got)
 		}
 	})
+	t.Run("api key resolver without static key", func(t *testing.T) {
+		t.Setenv("TYPESAFE_AI_API_KEY", "")
+		srv, requests := decisionServer(t, 200, `{"model":"jev-1.14.0","answers":{"ok":{"type":"noul","noul":0.9}}}`)
+		client, err := NewClient(typesafesdk.ProviderSettings{
+			BaseURL: srv.URL,
+			APIKeyResolver: func(context.Context) (string, error) {
+				return "resolved-api-key", nil
+			},
+		}, "jev-latest")
+		if err != nil {
+			t.Fatalf("NewClient with APIKeyResolver failed: %v", err)
+		}
+		_, err = client.Decide(t.Context(), decision.CallOptions{
+			State:     []decision.StatePart{decision.TextStatePart{Text: "hello"}},
+			Questions: map[string]decision.Question{"ok": decision.BooleanQuestion{}},
+		})
+		if err != nil {
+			t.Fatalf("Decide: %v", err)
+		}
+		if len(*requests) != 1 || (*requests)[0].Header.Get("Authorization") != "Bearer resolved-api-key" {
+			t.Fatalf("requests = %+v", *requests)
+		}
+	})
+}
+
+func TestDecideForwardsUnsupportedCallOptions(t *testing.T) {
+	srv, requests := decisionServer(t, 200, `{"model":"jev-1.14.0","answers":{"ok":{"type":"noul","noul":0.8}}}`)
+	client, err := NewClient(typesafesdk.ProviderSettings{APIKey: "test-api-key", BaseURL: srv.URL}, "jev-latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := client.Decide(t.Context(), decision.CallOptions{
+		State:           []decision.StatePart{decision.TextStatePart{Text: "hello"}},
+		Questions:       map[string]decision.Question{"ok": decision.BooleanQuestion{}},
+		MaxOutputTokens: ptr(256),
+		Reasoning:       ptr("high"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantWarnings := []decision.Warning{
+		{Type: "unsupported", Feature: "maxOutputTokens"},
+		{Type: "unsupported", Feature: "reasoning"},
+	}
+	if !reflect.DeepEqual(result.Warnings, wantWarnings) {
+		t.Fatalf("warnings = %+v, want %+v", result.Warnings, wantWarnings)
+	}
+
+	if len(*requests) != 1 {
+		t.Fatalf("requests = %d", len(*requests))
+	}
+	var wire map[string]any
+	if err := json.Unmarshal((*requests)[0].Body, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"maxOutputTokens", "max_output_tokens", "reasoning"} {
+		if _, exists := wire[forbidden]; exists {
+			t.Fatalf("wire body must not include %q: %s", forbidden, (*requests)[0].Body)
+		}
+	}
+}
+
+func TestDecideBoxQuestionInstructionsOmittedVsNull(t *testing.T) {
+	const boxResponse = `{
+		"model": "jev-1.14.0",
+		"answers": {
+			"omitted": {"type": "box", "box": {"top": 0.1, "bottom": 0.2, "left": 0.3, "right": 0.4}, "confidence": 0.8},
+			"rawNil": {"type": "box", "box": {"top": 0.1, "bottom": 0.2, "left": 0.3, "right": 0.4}, "confidence": 0.8},
+			"explicitNull": {"type": "box", "box": {"top": 0.2, "bottom": 0.3, "left": 0.4, "right": 0.5}, "confidence": 0.9},
+			"rawNull": {"type": "box", "box": {"top": 0.2, "bottom": 0.3, "left": 0.4, "right": 0.5}, "confidence": 0.9}
+		}
+	}`
+	srv, requests := decisionServer(t, 200, boxResponse)
+	client, err := NewClient(typesafesdk.ProviderSettings{APIKey: "test-api-key", BaseURL: srv.URL}, "jev-latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = client.Decide(t.Context(), decision.CallOptions{
+		State: []decision.StatePart{decision.TextStatePart{Text: "check boxes"}},
+		Questions: map[string]decision.Question{
+			"omitted":      decision.BoxQuestion{},
+			"rawNil":       decision.BoxQuestion{Instructions: decision.RawInput(nil)},
+			"explicitNull": decision.BoxQuestion{Instructions: decision.NullInput()},
+			"rawNull":      decision.BoxQuestion{Instructions: decision.RawInput(json.RawMessage("null"))},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(*requests) != 1 {
+		t.Fatalf("requests = %d", len(*requests))
+	}
+	var wire struct {
+		Questions map[string]map[string]json.RawMessage `json:"questions"`
+	}
+	if err := json.Unmarshal((*requests)[0].Body, &wire); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []string{"omitted", "rawNil"} {
+		if _, has := wire.Questions[id]["instructions"]; has {
+			t.Fatalf("%s BoxQuestion sent instructions: %s", id, (*requests)[0].Body)
+		}
+	}
+	for _, id := range []string{"explicitNull", "rawNull"} {
+		rawNull, has := wire.Questions[id]["instructions"]
+		if !has || string(rawNull) != "null" {
+			t.Fatalf("%s BoxQuestion instructions = (%v, %q), want (true, \"null\")", id, has, string(rawNull))
+		}
+	}
+}
+
+func TestDecideBoxQuestionInvalidRawInputRejectedBeforeIO(t *testing.T) {
+	srv, requests := decisionServer(t, 200, `{}`)
+	client, err := NewClient(typesafesdk.ProviderSettings{APIKey: "test-api-key", BaseURL: srv.URL}, "jev-latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = client.Decide(t.Context(), decision.CallOptions{
+		State: []decision.StatePart{decision.TextStatePart{Text: "check boxes"}},
+		Questions: map[string]decision.Question{
+			"badBox": decision.BoxQuestion{Instructions: decision.RawInput(json.RawMessage("invalid"))},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for invalid RawInput on BoxQuestion, got nil")
+	}
+	if len(*requests) != 0 {
+		t.Fatalf("requests = %d, want 0 (rejected before I/O)", len(*requests))
+	}
+}
+
+func TestDecideValidationOrderDeterministic(t *testing.T) {
+	t.Run("multiple unsupported questions", func(t *testing.T) {
+		model := &stubModel{supported: []typesafesdk.QuestionType{typesafesdk.QuestionTypeChoice}}
+		client := NewAdapter(model)
+
+		for range 50 {
+			_, err := client.Decide(t.Context(), decision.CallOptions{
+				State: []decision.StatePart{decision.TextStatePart{Text: "test"}},
+				Questions: map[string]decision.Question{
+					"z_last":   decision.BooleanQuestion{},
+					"a_first":  decision.ScoreQuestion{},
+					"m_middle": decision.BoxQuestion{},
+				},
+			})
+			var unsupported *decision.UnsupportedQuestionTypeError
+			if !errors.As(err, &unsupported) {
+				t.Fatalf("err = %v (%T), want *decision.UnsupportedQuestionTypeError", err, err)
+			}
+			if unsupported.QuestionID != "a_first" || unsupported.Type != decision.QuestionTypeScore {
+				t.Fatalf("unsupported = %+v, want {QuestionID: \"a_first\", Type: \"score\"}", unsupported)
+			}
+		}
+		if model.calls != 0 {
+			t.Fatalf("model calls = %d, want 0", model.calls)
+		}
+	})
+
+	t.Run("multiple invalid questions", func(t *testing.T) {
+		model := &stubModel{supported: []typesafesdk.QuestionType{typesafesdk.QuestionTypeBox}}
+		client := NewAdapter(model)
+
+		for range 50 {
+			_, err := client.Decide(t.Context(), decision.CallOptions{
+				State: []decision.StatePart{decision.TextStatePart{Text: "test"}},
+				Questions: map[string]decision.Question{
+					"z_bad": decision.BoxQuestion{Instructions: decision.JSONInput(make(chan int))},
+					"a_bad": decision.BoxQuestion{Instructions: decision.JSONInput(make(chan int))},
+					"m_bad": decision.BoxQuestion{Instructions: decision.JSONInput(make(chan int))},
+				},
+			})
+			if err == nil {
+				t.Fatal("expected error for invalid questions, got nil")
+			}
+			if !strings.Contains(err.Error(), `decision: question "a_bad":`) {
+				t.Fatalf("err = %q, want deterministic error for question \"a_bad\"", err.Error())
+			}
+		}
+		if model.calls != 0 {
+			t.Fatalf("model calls = %d, want 0", model.calls)
+		}
+	})
+}
+
+func TestDecideScoreLegendMetadata(t *testing.T) {
+	const scoreLegendResponse = `{
+		"model": "jev-1.14.0",
+		"answers": {
+			"severity": {
+				"type": "score",
+				"score": 0.97,
+				"confidence": 0.64,
+				"probabilities": {"0": 0.13, "1": 0.76, "2": 0.11},
+				"legend": {
+					"0": {"meaning": "Cosmetic"},
+					"1": "Functionality impaired",
+					"2": "Blocking"
+				}
+			}
+		}
+	}`
+	srv, _ := decisionServer(t, 200, scoreLegendResponse)
+	client, err := NewClient(typesafesdk.ProviderSettings{APIKey: "test-api-key", BaseURL: srv.URL}, "jev-latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := client.Decide(t.Context(), decision.CallOptions{
+		State: []decision.StatePart{decision.TextStatePart{Text: "issue report"}},
+		Questions: map[string]decision.Question{
+			"severity": decision.ScoreQuestion{
+				Criteria: []*decision.Input{
+					ptr(decision.JSONInput(map[string]any{"meaning": "Cosmetic"})),
+					ptr(decision.StringInput("Functionality impaired")),
+					ptr(decision.StringInput("Blocking")),
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	legend, ok := result.ProviderMetadata["typesafe"]["legend"].(map[string]map[string]any)
+	if !ok {
+		t.Fatalf("legend metadata = %#v", result.ProviderMetadata)
+	}
+	wantLegend := map[string]map[string]any{
+		"severity": {
+			"0": map[string]any{"meaning": "Cosmetic"},
+			"1": "Functionality impaired",
+			"2": "Blocking",
+		},
+	}
+	if !reflect.DeepEqual(legend, wantLegend) {
+		t.Fatalf("legend = %#v, want %#v", legend, wantLegend)
+	}
 }
 
 func TestDecidePropagatesAPIError(t *testing.T) {

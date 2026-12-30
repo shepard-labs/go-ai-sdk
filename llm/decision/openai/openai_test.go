@@ -626,3 +626,46 @@ func TestNewClientCustomFetcher(t *testing.T) {
 		t.Fatalf("answer = %+v", got)
 	}
 }
+
+func TestDecideForwardsUnsupportedCallOptions(t *testing.T) {
+	srv, requests := decisionServer(t, 200, `{"model":"gpt-6-luna","answers":[{"type":"predicate","name":"ok","probability":0.8}]}`)
+	client, err := NewClient(openaisdk.ProviderSettings{
+		APIKey:  "test-api-key",
+		BaseURL: srv.URL,
+		Retry:   &openaisdk.RetryOptions{MaxRetries: 0},
+	}, "gpt-6-luna")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := client.Decide(t.Context(), decision.CallOptions{
+		State:           []decision.StatePart{decision.TextStatePart{Text: "hello"}},
+		Questions:       map[string]decision.Question{"ok": decision.BooleanQuestion{}},
+		MaxOutputTokens: ptr(256),
+		Reasoning:       ptr("high"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantWarnings := []decision.Warning{
+		{Type: "unsupported", Feature: "maxOutputTokens"},
+		{Type: "unsupported", Feature: "reasoning"},
+	}
+	if !reflect.DeepEqual(result.Warnings, wantWarnings) {
+		t.Fatalf("warnings = %+v, want %+v", result.Warnings, wantWarnings)
+	}
+
+	if len(*requests) != 1 {
+		t.Fatalf("requests = %d", len(*requests))
+	}
+	var wire map[string]any
+	if err := json.Unmarshal((*requests)[0].Body, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"maxOutputTokens", "max_output_tokens", "reasoning"} {
+		if _, exists := wire[forbidden]; exists {
+			t.Fatalf("wire body must not include %q: %s", forbidden, (*requests)[0].Body)
+		}
+	}
+}

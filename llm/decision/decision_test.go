@@ -51,6 +51,26 @@ func TestJSONInputMarshalErrorSurfaces(t *testing.T) {
 	}
 }
 
+func TestInputIsZero(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input Input
+		want  bool
+	}{
+		{"zero value", Input{}, true},
+		{"null input", NullInput(), false},
+		{"string input", StringInput("Pick a department"), false},
+		{"empty string input", StringInput(""), false},
+		{"deferred error", JSONInput(func() {}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.input.IsZero(); got != tc.want {
+				t.Fatalf("IsZero() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestInputPointerSemantics(t *testing.T) {
 	// *Input is nullable in questions; a nil pointer marshals as null and a
 	// set pointer marshals its value.
