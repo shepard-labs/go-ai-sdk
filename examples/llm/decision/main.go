@@ -24,7 +24,7 @@ func main() {
 		log.Fatal("TYPESAFE_AI_API_KEY is not set: export a TypeSafe AI API key to run this example")
 	}
 
-	client, err := decisiontypesafe.NewClient(typesafe.ProviderSettings{}, "jev-latest")
+	client, err := decisiontypesafe.NewClient(typesafe.ProviderSettings{}, typesafe.ModelJev116)
 	if err != nil {
 		log.Fatalf("create client: %v", err)
 	}

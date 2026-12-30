@@ -19,9 +19,8 @@ func main() {
 	if os.Getenv("TYPESAFE_AI_API_KEY") == "" {
 		log.Fatal("TYPESAFE_AI_API_KEY is not set")
 	}
-	// jev-1.14.0 is the first release that accepts image input; jev-latest
-	// currently maps to jev-1.13 which rejects it.
-	model := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{}).DecisionModel("jev-1.14.0")
+	// Pin jev-1.16.0 (LTS), which supports image inputs.
+	model := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{}).DecisionModel(typesafe.ModelJev116)
 
 	// Inline image: the SDK switches to multipart, uploads the JPEG as a named
 	// asset, and places the generated reference into state automatically.

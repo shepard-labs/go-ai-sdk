@@ -20,7 +20,7 @@ func main() {
 	if os.Getenv("TYPESAFE_AI_API_KEY") == "" {
 		log.Fatal("TYPESAFE_AI_API_KEY is not set")
 	}
-	model := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{}).DecisionModel("jev-latest")
+	model := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{}).DecisionModel(typesafe.ModelJev116)
 
 	result, err := model.DoDecide(context.Background(), typesafe.DecisionCallOptions{
 		State: []typesafe.StatePart{

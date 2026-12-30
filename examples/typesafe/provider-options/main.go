@@ -1,6 +1,7 @@
-// Command provider-options shows the "typesafe" namespace: longContext is
-// the only supported key; unknown keys produce warnings, wrong types produce
-// *InvalidArgumentError, and other namespaces are ignored.
+// Command provider-options shows the "typesafe" namespace: the typed
+// DecisionProviderOptions helper for longContext (the only supported key),
+// warnings for unknown keys, *InvalidArgumentError for wrong types, and
+// isolation of foreign namespaces.
 //
 //	TYPESAFE_AI_API_KEY=ts-... go run ./examples/typesafe/provider-options
 package main
@@ -20,7 +21,7 @@ func main() {
 	if os.Getenv("TYPESAFE_AI_API_KEY") == "" {
 		log.Fatal("TYPESAFE_AI_API_KEY is not set")
 	}
-	model := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{}).DecisionModel("jev-latest")
+	model := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{}).DecisionModel(typesafe.ModelJev116)
 
 	base := typesafe.DecisionCallOptions{
 		State: []typesafe.StatePart{typesafe.TextStatePart{Text: "Test."}},
@@ -29,12 +30,21 @@ func main() {
 		},
 	}
 
-	// Unknown typesafe.* key → Warning, call still succeeds.
+	// Typed helper for the supported "typesafe" namespace keys.
 	opts := base
+	opts.ProviderOptions = typesafe.DecisionProviderOptions{LongContext: ptr(false)}.ProviderOptions()
+	r, err := model.DoDecide(context.Background(), opts)
+	if err != nil {
+		log.Fatalf("decide: %v", err)
+	}
+	fmt.Printf("typed options warnings (want none): %v\n", r.Warnings)
+
+	// Unknown typesafe.* key → Warning, call still succeeds.
+	opts = base
 	opts.ProviderOptions = map[string]map[string]any{
 		"typesafe": {"temperature": 0, "longContext": false},
 	}
-	r, err := model.DoDecide(context.Background(), opts)
+	r, err = model.DoDecide(context.Background(), opts)
 	if err != nil {
 		log.Fatalf("decide: %v", err)
 	}

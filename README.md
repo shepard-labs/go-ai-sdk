@@ -456,7 +456,7 @@ import (
 )
 
 func main() {
-    client, err := decisiontypesafe.NewClient(typesafe.ProviderSettings{}, "jev-latest")
+    client, err := decisiontypesafe.NewClient(typesafe.ProviderSettings{}, typesafe.ModelJev116)
     if err != nil {
         log.Fatal(err)
     }
@@ -485,7 +485,7 @@ func main() {
 func ptr[T any](v T) *T { return &v }
 ```
 
-TypeSafe confidence (distinct from probabilities) is exposed separately at `result.ProviderMetadata["typesafe"]["confidence"]` per question ID; boolean answers have no confidence entry. The API rounds probabilities and scores to 2 decimal places, declared by `result.Rounding`; values are not altered. Choice questions accept at most 255 options and score questions at most 10 levels. Image state and box questions switch the request to multipart and enable the `TypeSafe-Danger-Zone-Images` header; `ProviderOptions["typesafe"]["longContext"]` enables long-context mode.
+TypeSafe confidence (distinct from probabilities) is exposed separately at `result.ProviderMetadata["typesafe"]["confidence"]` per question ID (boolean answers have no confidence entry), and score legends are exposed at `result.ProviderMetadata["typesafe"]["legend"]` per question ID when returned by the API. The API rounds probabilities and scores to 2 decimal places, declared by `result.Rounding`; values are not altered. Choice questions accept 1 to 255 options and score questions 1 to 10 non-null levels. Image state and box questions switch the request to multipart and enable the `TypeSafe-Danger-Zone-Images` header; `ProviderOptions["typesafe"]["longContext"]` enables long-context mode.
 
 ## Authentication
 

@@ -22,7 +22,7 @@ func main() {
 	}
 
 	// NewClient checks the key up front; NewAdapter wraps an existing model.
-	client, err := decisiontypesafe.NewClient(typesafe.ProviderSettings{}, "jev-latest")
+	client, err := decisiontypesafe.NewClient(typesafe.ProviderSettings{}, typesafe.ModelJev116)
 	if err != nil {
 		log.Fatalf("create client: %v", err)
 	}

@@ -19,9 +19,8 @@ func main() {
 	if os.Getenv("TYPESAFE_AI_API_KEY") == "" {
 		log.Fatal("TYPESAFE_AI_API_KEY is not set")
 	}
-	// Box requires jev-1.14 or newer — jev-latest currently maps to 1.13 and
-	// rejects Box questions with 400 Invalid request.
-	model := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{}).DecisionModel("jev-1.14.0")
+	// Pin jev-1.16.0 (LTS), which supports image inputs and Box questions.
+	model := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{}).DecisionModel(typesafe.ModelJev116)
 
 	r, err := model.DoDecide(context.Background(), typesafe.DecisionCallOptions{
 		State: []typesafe.StatePart{

@@ -23,7 +23,7 @@ func main() {
 
 	// ProviderSettings{} reads APIKey from TYPESAFE_AI_API_KEY lazily.
 	provider := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{})
-	model := provider.DecisionModel("jev-latest")
+	model := provider.DecisionModel(typesafe.ModelJev116)
 
 	result, err := model.DoDecide(context.Background(), typesafe.DecisionCallOptions{
 		State: []typesafe.StatePart{

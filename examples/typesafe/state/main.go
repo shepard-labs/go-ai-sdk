@@ -18,7 +18,7 @@ func main() {
 	if os.Getenv("TYPESAFE_AI_API_KEY") == "" {
 		log.Fatal("TYPESAFE_AI_API_KEY is not set")
 	}
-	model := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{}).DecisionModel("jev-latest")
+	model := typesafe.CreateTypeSafeAI(typesafe.ProviderSettings{}).DecisionModel(typesafe.ModelJev116)
 
 	// 1. A single JSONStatePart is sent as the raw JSON value — the API sees a
 	//    structured object, not a string containing JSON.

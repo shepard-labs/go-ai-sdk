@@ -21,7 +21,7 @@ type echo struct{ last *http.Request }
 
 func (e *echo) Do(r *http.Request) (*http.Response, error) {
 	e.last = r
-	body := `{"model":"jev-latest","answers":{"ok":{"type":"noul","noul":1}}}`
+	body := `{"model":"jev-1.16.0","answers":{"ok":{"type":"noul","noul":1}}}`
 	return &http.Response{
 		StatusCode: 200,
 		Header:     http.Header{"Content-Type": {"application/json"}},
@@ -39,7 +39,7 @@ func main() {
 			"X-Env":  {"prod"},
 		},
 	})
-	model := provider.DecisionModel("jev-latest")
+	model := provider.DecisionModel(typesafe.ModelJev116)
 
 	_, err := model.DoDecide(context.Background(), typesafe.DecisionCallOptions{
 		State: []typesafe.StatePart{typesafe.TextStatePart{Text: "ping"}},
