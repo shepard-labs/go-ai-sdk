@@ -3,9 +3,11 @@ package adapters
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shepard-labs/go-ai-sdk/llm"
@@ -35,6 +37,7 @@ func (f *fakeOpenAICompatibleModel) DoGenerate(ctx context.Context, opts openaic
 	return f.result, f.err
 }
 func (f *fakeOpenAICompatibleModel) DoStream(ctx context.Context, opts openaicompatible.StreamOptions) (*openaicompatible.StreamResult, error) {
+	f.lastOptions = opts.GenerateOptions
 	return f.stream, f.err
 }
 
@@ -182,4 +185,238 @@ func TestNewOpenAICompatibleClientRequiresBaseURL(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for missing BaseURL")
 	}
+}
+
+func TestOpenAICompatibleCapabilitiesReportsReasoning(t *testing.T) {
+	adapter := NewOpenAICompatibleAdapter(&fakeOpenAICompatibleModel{modelID: "qwen-3"}).(*OpenAICompatibleAdapter)
+	if !adapter.Capabilities().Reasoning {
+		t.Fatal("Capabilities().Reasoning = false, want true")
+	}
+	if !adapter.CapabilitiesForModel("deepseek-r1").Reasoning {
+		t.Fatal("CapabilitiesForModel().Reasoning = false, want true")
+	}
+}
+
+func TestOpenAICompatibleNeutralReasoningForwarding(t *testing.T) {
+	cases := []struct {
+		name   string
+		effort llm.ReasoningEffort
+		want   openaicompatible.ReasoningEffort
+	}{
+		{"none", llm.ReasoningNone, openaicompatible.ReasoningNone},
+		{"minimal", llm.ReasoningMinimal, openaicompatible.ReasoningMinimal},
+		{"low", llm.ReasoningLow, openaicompatible.ReasoningLow},
+		{"medium", llm.ReasoningMedium, openaicompatible.ReasoningMedium},
+		{"high", llm.ReasoningHigh, openaicompatible.ReasoningHigh},
+		{"xhigh", llm.ReasoningXHigh, openaicompatible.ReasoningXHigh},
+		{"max", llm.ReasoningEffort(openaicompatible.ReasoningMax), openaicompatible.ReasoningMax},
+		{"provider-default", llm.ReasoningEffort(openaicompatible.ReasoningProviderDefault), openaicompatible.ReasoningProviderDefault},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model := &fakeOpenAICompatibleModel{result: &openaicompatible.GenerateResult{FinishReason: openaicompatible.FinishReason{Unified: "stop"}}}
+			res, err := NewOpenAICompatibleAdapter(model).Generate(t.Context(), GenerateOptions{
+				Reasoning: &llm.ReasoningOptions{Effort: tc.effort},
+			})
+			if err != nil {
+				t.Fatalf("Generate error = %v", err)
+			}
+			if model.lastOptions.Reasoning != tc.want {
+				t.Fatalf("Reasoning = %q, want %q", model.lastOptions.Reasoning, tc.want)
+			}
+			if len(res.Warnings) != 0 {
+				t.Fatalf("warnings = %#v, want none", res.Warnings)
+			}
+		})
+	}
+}
+
+func TestOpenAICompatibleNeutralReasoningBudgetPolicy(t *testing.T) {
+	t.Run("positive budget errors under default policy", func(t *testing.T) {
+		model := &fakeOpenAICompatibleModel{result: &openaicompatible.GenerateResult{FinishReason: openaicompatible.FinishReason{Unified: "stop"}}}
+		_, err := NewOpenAICompatibleAdapter(model).Generate(t.Context(), GenerateOptions{
+			Reasoning: &llm.ReasoningOptions{Effort: llm.ReasoningMedium, BudgetTokens: new(512)},
+		})
+		ufe, ok := errors.AsType[*llm.UnsupportedFeatureError](err)
+		if !ok || ufe.Provider != "openaicompatible" || ufe.Feature != "reasoning_budget" {
+			t.Fatalf("error = %v, want UnsupportedFeatureError(openaicompatible, reasoning_budget)", err)
+		}
+	})
+
+	t.Run("positive budget warns under warn policy and still forwards effort", func(t *testing.T) {
+		model := &fakeOpenAICompatibleModel{result: &openaicompatible.GenerateResult{FinishReason: openaicompatible.FinishReason{Unified: "stop"}}}
+		res, err := NewOpenAICompatibleAdapter(model).Generate(t.Context(), GenerateOptions{
+			Reasoning:                &llm.ReasoningOptions{Effort: llm.ReasoningMedium, BudgetTokens: new(512)},
+			UnsupportedFeaturePolicy: llm.UnsupportedFeaturePolicyWarn,
+		})
+		if err != nil {
+			t.Fatalf("Generate error = %v", err)
+		}
+		if model.lastOptions.Reasoning != openaicompatible.ReasoningMedium {
+			t.Fatalf("Reasoning = %q, want medium", model.lastOptions.Reasoning)
+		}
+		if len(res.Warnings) != 1 || res.Warnings[0].Code != "reasoning_budget_unsupported" || res.Warnings[0].Provider != "openaicompatible" {
+			t.Fatalf("warnings = %#v, want 1 reasoning_budget_unsupported warning", res.Warnings)
+		}
+	})
+
+	t.Run("none with positive budget emits single warning under warn policy", func(t *testing.T) {
+		model := &fakeOpenAICompatibleModel{result: &openaicompatible.GenerateResult{FinishReason: openaicompatible.FinishReason{Unified: "stop"}}}
+		res, err := NewOpenAICompatibleAdapter(model).Generate(t.Context(), GenerateOptions{
+			Reasoning:                &llm.ReasoningOptions{Effort: llm.ReasoningNone, BudgetTokens: new(256)},
+			UnsupportedFeaturePolicy: llm.UnsupportedFeaturePolicyWarn,
+		})
+		if err != nil {
+			t.Fatalf("Generate error = %v", err)
+		}
+		if model.lastOptions.Reasoning != openaicompatible.ReasoningNone {
+			t.Fatalf("Reasoning = %q, want none", model.lastOptions.Reasoning)
+		}
+		if len(res.Warnings) != 1 || res.Warnings[0].Provider != "openaicompatible" {
+			t.Fatalf("warnings = %#v, want exactly 1 warning", res.Warnings)
+		}
+	})
+
+	t.Run("unknown effort errors by default and warns without forwarding under warn policy", func(t *testing.T) {
+		model := &fakeOpenAICompatibleModel{result: &openaicompatible.GenerateResult{FinishReason: openaicompatible.FinishReason{Unified: "stop"}}}
+		_, err := NewOpenAICompatibleAdapter(model).Generate(t.Context(), GenerateOptions{
+			Reasoning: &llm.ReasoningOptions{Effort: llm.ReasoningEffort("turbo")},
+		})
+		if ufe, ok := errors.AsType[*llm.UnsupportedFeatureError](err); !ok || ufe.Feature != "reasoning_effort" {
+			t.Fatalf("error = %v, want UnsupportedFeatureError(reasoning_effort)", err)
+		}
+
+		res, err := NewOpenAICompatibleAdapter(model).Generate(t.Context(), GenerateOptions{
+			Reasoning:                &llm.ReasoningOptions{Effort: llm.ReasoningEffort("turbo")},
+			UnsupportedFeaturePolicy: llm.UnsupportedFeaturePolicyWarn,
+		})
+		if err != nil {
+			t.Fatalf("Generate error = %v", err)
+		}
+		if model.lastOptions.Reasoning != "" {
+			t.Fatalf("Reasoning = %q, want empty for unknown effort", model.lastOptions.Reasoning)
+		}
+		if len(res.Warnings) != 1 || res.Warnings[0].Code != "unsupported_feature" {
+			t.Fatalf("warnings = %#v, want unsupported_feature warning", res.Warnings)
+		}
+	})
+}
+
+func TestOpenAICompatibleStreamForwardsReasoningAndPreflightWarnings(t *testing.T) {
+	upstream := make(chan openaicompatible.StreamPart, 2)
+	upstream <- openaicompatible.StreamTextDelta{ID: "t1", Text: "hello"}
+	upstream <- openaicompatible.StreamFinish{FinishReason: openaicompatible.FinishReason{Unified: "stop"}}
+	close(upstream)
+
+	model := &fakeOpenAICompatibleModel{
+		stream: &openaicompatible.StreamResult{Stream: upstream, Parts: upstream},
+	}
+	ch, err := NewOpenAICompatibleAdapter(model).Stream(t.Context(), GenerateOptions{
+		Reasoning:                &llm.ReasoningOptions{Effort: llm.ReasoningXHigh, BudgetTokens: new(1024)},
+		UnsupportedFeaturePolicy: llm.UnsupportedFeaturePolicyWarn,
+	})
+	if err != nil {
+		t.Fatalf("Stream error = %v", err)
+	}
+	if model.lastOptions.Reasoning != openaicompatible.ReasoningXHigh {
+		t.Fatalf("DoStream Reasoning = %q, want xhigh", model.lastOptions.Reasoning)
+	}
+	var got []StreamPart
+	for part := range ch {
+		got = append(got, part)
+	}
+	if len(got) != 3 {
+		t.Fatalf("stream parts = %#v, want 3 parts (warning, text delta, finish)", got)
+	}
+	warnPart, ok := got[0].(StreamWarning)
+	if !ok || warnPart.Warning.Code != "reasoning_budget_unsupported" || warnPart.Warning.Provider != "openaicompatible" {
+		t.Fatalf("part[0] = %#v, want StreamWarning(reasoning_budget_unsupported)", got[0])
+	}
+	if delta, ok := got[1].(StreamTextDelta); !ok || delta.Text != "hello" {
+		t.Fatalf("part[1] = %#v, want StreamTextDelta(hello)", got[1])
+	}
+	if _, ok := got[2].(StreamFinish); !ok {
+		t.Fatalf("part[2] = %#v, want StreamFinish", got[2])
+	}
+}
+
+func TestOpenAICompatibleStreamContextCancellation(t *testing.T) {
+	t.Run("pre-flight warnings with already-canceled ctx emits StreamError and closes out", func(t *testing.T) {
+		upstream := make(chan openaicompatible.StreamPart)
+		model := &fakeOpenAICompatibleModel{
+			stream: &openaicompatible.StreamResult{Stream: upstream, Parts: upstream},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		ch, err := NewOpenAICompatibleAdapter(model).Stream(ctx, GenerateOptions{
+			Reasoning:                &llm.ReasoningOptions{Effort: llm.ReasoningXHigh, BudgetTokens: new(1024)},
+			UnsupportedFeaturePolicy: llm.UnsupportedFeaturePolicyWarn,
+		})
+		if err != nil {
+			t.Fatalf("Stream error = %v", err)
+		}
+
+		var got []StreamPart
+		for part := range ch {
+			got = append(got, part)
+		}
+		if len(got) == 0 {
+			t.Fatal("received 0 parts, want StreamError(context.Canceled)")
+		}
+		last, ok := got[len(got)-1].(StreamError)
+		if !ok || !errors.Is(last.Err, context.Canceled) {
+			t.Fatalf("parts = %#v, want last part StreamError(context.Canceled)", got)
+		}
+	})
+
+	t.Run("pre-flight warnings with canceled ctx without consumer reading does not deadlock or leak", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			upstream := make(chan openaicompatible.StreamPart)
+			model := &fakeOpenAICompatibleModel{
+				stream: &openaicompatible.StreamResult{Stream: upstream, Parts: upstream},
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+
+			_, err := NewOpenAICompatibleAdapter(model).Stream(ctx, GenerateOptions{
+				Reasoning:                &llm.ReasoningOptions{Effort: llm.ReasoningXHigh, BudgetTokens: new(1024)},
+				UnsupportedFeaturePolicy: llm.UnsupportedFeaturePolicyWarn,
+			})
+			if err != nil {
+				t.Fatalf("Stream error = %v", err)
+			}
+			// Wait for the adapter goroutine to fill the 1-slot buffer with the pre-flight warning and block.
+			synctest.Wait()
+			// Cancel without ever reading from the returned channel.
+			cancel()
+			// synctest.Test fails if the adapter goroutine deadlocks or leaks on return.
+			synctest.Wait()
+		})
+	})
+
+	t.Run("multi-part mapping with canceled ctx without consumer reading does not deadlock or leak", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			upstream := make(chan openaicompatible.StreamPart, 1)
+			upstream <- openaicompatible.StreamStart{
+				Warnings: []openaicompatible.Warning{
+					{Type: "w1", Message: "first"},
+					{Type: "w2", Message: "second"},
+				},
+			}
+			model := &fakeOpenAICompatibleModel{
+				stream: &openaicompatible.StreamResult{Stream: upstream, Parts: upstream},
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+
+			_, err := NewOpenAICompatibleAdapter(model).Stream(ctx, GenerateOptions{})
+			if err != nil {
+				t.Fatalf("Stream error = %v", err)
+			}
+			// Wait until the goroutine sends the first mapped warning into the 1-slot buffer and blocks on the second.
+			synctest.Wait()
+			cancel()
+			// synctest.Test fails if the adapter goroutine deadlocks or leaks on return.
+			synctest.Wait()
+		})
+	})
 }

@@ -56,8 +56,7 @@ func NewOpenAICompatibleClient(settings OpenAICompatibleSettings, modelID string
 // Capabilities reports the feature set supported by the OpenAI-compatible
 // adapter. Actual support varies by the backing endpoint (Ollama, LM Studio,
 // vLLM, etc.); these flags reflect what the adapter is able to forward, not a
-// guarantee the endpoint honors them. Reasoning is reported false because the
-// generic OpenAI-compatible wire format does not standardize reasoning output.
+// guarantee the endpoint honors them.
 func (a *OpenAICompatibleAdapter) Capabilities() Capabilities {
 	return a.CapabilitiesForModel(a.defaultModelID)
 }
@@ -77,7 +76,7 @@ func (a *OpenAICompatibleAdapter) CapabilitiesForModel(modelID string) Capabilit
 		StructuredOutput:   true,
 		JSONMode:           true,
 		Images:             true,
-		Reasoning:          false,
+		Reasoning:          true,
 		ParallelToolCalls:  true,
 		PromptCaching:      false,
 	}, modelID)
@@ -151,7 +150,7 @@ func (a *OpenAICompatibleAdapter) Stream(ctx context.Context, opts GenerateOptio
 	if err != nil {
 		return nil, err
 	}
-	sdkOpts, _, err := toOpenAICompatibleOptions(opts, false)
+	sdkOpts, optWarnings, err := toOpenAICompatibleOptions(opts, false)
 	if err != nil {
 		return nil, err
 	}
@@ -159,24 +158,51 @@ func (a *OpenAICompatibleAdapter) Stream(ctx context.Context, opts GenerateOptio
 	if err != nil {
 		return nil, err
 	}
-	out := make(chan StreamPart)
+	out := make(chan StreamPart, 1)
 	go func() {
 		defer close(out)
+		emitCtxErr := func() {
+			select {
+			case out <- StreamError{Err: ctx.Err()}:
+			default:
+			}
+		}
+		for _, w := range optWarnings {
+			if ctx.Err() != nil {
+				emitCtxErr()
+				return
+			}
+			select {
+			case out <- StreamWarning{Warning: w}:
+			case <-ctx.Done():
+				emitCtxErr()
+				return
+			}
+		}
 		parts := result.Parts
 		if parts == nil {
 			parts = result.Stream
 		}
 		for {
+			if ctx.Err() != nil {
+				emitCtxErr()
+				return
+			}
 			select {
 			case <-ctx.Done():
-				out <- StreamError{Err: ctx.Err()}
+				emitCtxErr()
 				return
 			case part, ok := <-parts:
 				if !ok {
 					return
 				}
 				for _, mapped := range mapOpenAICompatibleStreamPart(part) {
-					out <- fillStreamMetadataModelID(mapped, effectiveModelID)
+					select {
+					case out <- fillStreamMetadataModelID(mapped, effectiveModelID):
+					case <-ctx.Done():
+						emitCtxErr()
+						return
+					}
 				}
 			}
 		}
@@ -264,13 +290,14 @@ func openAICompatibleProviderMetadata(provider string, pm openaicompatiblesdk.Pr
 	return ProviderMetadata{provider: pm}
 }
 
-func toOpenAICompatibleOptions(opts GenerateOptions, allowNeutralReasoning bool) (openaicompatiblesdk.GenerateOptions, []Warning, error) {
+func toOpenAICompatibleOptions(opts GenerateOptions, isOpenAI bool) (openaicompatiblesdk.GenerateOptions, []Warning, error) {
 	var warnings []Warning
-	if err := validateReasoning(opts.UnsupportedFeaturePolicy, "openai", opts.Reasoning, &warnings); err != nil {
-		return openaicompatiblesdk.GenerateOptions{}, nil, err
-	}
-	if opts.Reasoning != nil && !allowNeutralReasoning {
-		if err := unsupportedFeature(opts.UnsupportedFeaturePolicy, "openaicompatible", "reasoning", "neutral reasoning is not supported by generic OpenAI-compatible adapters", &warnings); err != nil {
+	if isOpenAI {
+		if err := validateReasoning(opts.UnsupportedFeaturePolicy, "openai", opts.Reasoning, &warnings); err != nil {
+			return openaicompatiblesdk.GenerateOptions{}, nil, err
+		}
+	} else {
+		if err := validateOpenAICompatibleReasoning(opts.UnsupportedFeaturePolicy, opts.Reasoning, &warnings); err != nil {
 			return openaicompatiblesdk.GenerateOptions{}, nil, err
 		}
 	}
@@ -321,13 +348,56 @@ func toOpenAICompatibleOptions(opts GenerateOptions, allowNeutralReasoning bool)
 			sdkOpts.ProviderOptions[key] = cloneProviderOptionMap(po)
 		}
 	}
-	if opts.Reasoning != nil && allowNeutralReasoning {
-		if err := applyOpenAIReasoningOptions(&sdkOpts, opts.Reasoning, opts.UnsupportedFeaturePolicy, &warnings); err != nil {
-			return openaicompatiblesdk.GenerateOptions{}, nil, err
+	if opts.Reasoning != nil {
+		if isOpenAI {
+			if err := applyOpenAIReasoningOptions(&sdkOpts, opts.Reasoning, opts.UnsupportedFeaturePolicy, &warnings); err != nil {
+				return openaicompatiblesdk.GenerateOptions{}, nil, err
+			}
+		} else {
+			if err := applyOpenAICompatibleReasoningOptions(&sdkOpts, opts.Reasoning, opts.UnsupportedFeaturePolicy, &warnings); err != nil {
+				return openaicompatiblesdk.GenerateOptions{}, nil, err
+			}
 		}
 	}
 	sdkOpts.Headers = toHTTPHeader(opts.Headers)
 	return sdkOpts, warnings, nil
+}
+
+func validateOpenAICompatibleReasoning(policy llm.UnsupportedFeaturePolicy, reasoning *llm.ReasoningOptions, warnings *[]llm.Warning) error {
+	if reasoning == nil {
+		return nil
+	}
+	switch openaicompatiblesdk.ReasoningEffort(reasoning.Effort) {
+	case openaicompatiblesdk.ReasoningMax, openaicompatiblesdk.ReasoningProviderDefault:
+		proxy := *reasoning
+		proxy.Effort = llm.ReasoningHigh
+		return validateReasoning(policy, "openaicompatible", &proxy, warnings)
+	default:
+		return validateReasoning(policy, "openaicompatible", reasoning, warnings)
+	}
+}
+
+func applyOpenAICompatibleReasoningOptions(sdkOpts *openaicompatiblesdk.GenerateOptions, reasoning *llm.ReasoningOptions, policy llm.UnsupportedFeaturePolicy, warnings *[]llm.Warning) error {
+	if reasoning == nil || (reasoning.Effort == "" && reasoning.BudgetTokens == nil) {
+		return nil
+	}
+	if reasoning.BudgetTokens != nil && *reasoning.BudgetTokens > 0 && reasoning.Effort != llm.ReasoningNone {
+		if err := reasoningFeature(policy, "openaicompatible", "reasoning_budget_unsupported", "reasoning_budget", "budgetTokens are not supported by OpenAI-compatible reasoning effort", warnings); err != nil {
+			return err
+		}
+	}
+	switch effort := openaicompatiblesdk.ReasoningEffort(reasoning.Effort); effort {
+	case openaicompatiblesdk.ReasoningNone,
+		openaicompatiblesdk.ReasoningMinimal,
+		openaicompatiblesdk.ReasoningLow,
+		openaicompatiblesdk.ReasoningMedium,
+		openaicompatiblesdk.ReasoningHigh,
+		openaicompatiblesdk.ReasoningXHigh,
+		openaicompatiblesdk.ReasoningMax,
+		openaicompatiblesdk.ReasoningProviderDefault:
+		sdkOpts.Reasoning = effort
+	}
+	return nil
 }
 
 func applyOpenAIReasoningOptions(sdkOpts *openaicompatiblesdk.GenerateOptions, reasoning *llm.ReasoningOptions, policy llm.UnsupportedFeaturePolicy, warnings *[]llm.Warning) error {
