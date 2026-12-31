@@ -8,13 +8,15 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
 const (
-	endpointChat   = "/chat"
-	endpointEmbed  = "/embed"
-	endpointRerank = "/rerank"
+	endpointChat                = "/chat"
+	endpointEmbed               = "/embed"
+	endpointRerank              = "/rerank"
+	endpointAudioTranscriptions = "/audio/transcriptions"
 )
 
 type apiResponse struct {
@@ -36,21 +38,57 @@ func (p *cohereProvider) requestURL(path string) (string, error) {
 	}
 	return u.String(), nil
 }
-func (p *cohereProvider) headersForCall(perCall http.Header) http.Header {
+func (p *cohereProvider) headersForCall(ctx context.Context, perCall http.Header) (http.Header, error) {
 	h := cloneHeader(p.headers)
+	hasPerCallAuth := false
 	for k, values := range perCall {
+		if len(values) == 0 {
+			continue
+		}
+		if strings.EqualFold(k, "Authorization") {
+			for _, v := range values {
+				if strings.TrimSpace(v) != "" {
+					hasPerCallAuth = true
+					break
+				}
+			}
+		}
+	}
+	if p.apiKeyResolver != nil && !hasPerCallAuth && !p.explicitAuthHeader {
+		key, err := p.apiKeyResolver(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(key) == "" {
+			return nil, ErrMissingAPIKey
+		}
+		h.Set("Authorization", "Bearer "+key)
+	}
+	for k, values := range perCall {
+		if len(values) == 0 {
+			continue
+		}
+		if strings.EqualFold(k, "Authorization") && !hasPerCallAuth {
+			continue
+		}
 		h.Del(k)
 		for _, v := range values {
 			h.Add(k, v)
 		}
 	}
-	return h
+	return h, nil
 }
 func (p *cohereProvider) executeJSON(ctx context.Context, path string, body []byte, perCall http.Header) (*apiResponse, error) {
 	if p.err != nil {
 		return nil, p.err
 	}
-	return p.executeBuffered(ctx, http.MethodPost, path, body, perCall)
+	return p.executeBuffered(ctx, http.MethodPost, path, "application/json", body, perCall)
+}
+func (p *cohereProvider) executeMultipart(ctx context.Context, path, contentType string, body []byte, perCall http.Header) (*apiResponse, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.executeBuffered(ctx, http.MethodPost, path, contentType, body, perCall)
 }
 
 func (p *cohereProvider) executeStream(ctx context.Context, path string, body []byte, perCall http.Header) (*httpStreamResponse, error) {
@@ -70,7 +108,11 @@ func (p *cohereProvider) executeStream(ctx context.Context, path string, body []
 		if err != nil {
 			return nil, err
 		}
-		for k, values := range p.headersForCall(perCall) {
+		callHeaders, err := p.headersForCall(ctx, perCall)
+		if err != nil {
+			return nil, err
+		}
+		for k, values := range callHeaders {
 			for _, v := range values {
 				req.Header.Add(k, v)
 			}
@@ -118,7 +160,7 @@ func (p *cohereProvider) executeStream(ctx context.Context, path string, body []
 	return nil, lastErr
 }
 
-func (p *cohereProvider) executeBuffered(ctx context.Context, method, path string, body []byte, perCall http.Header) (*apiResponse, error) {
+func (p *cohereProvider) executeBuffered(ctx context.Context, method, path, contentType string, body []byte, perCall http.Header) (*apiResponse, error) {
 	requestURL, err := p.requestURL(path)
 	if err != nil {
 		return nil, err
@@ -132,13 +174,17 @@ func (p *cohereProvider) executeBuffered(ctx context.Context, method, path strin
 		if err != nil {
 			return nil, err
 		}
-		for k, values := range p.headersForCall(perCall) {
+		callHeaders, err := p.headersForCall(ctx, perCall)
+		if err != nil {
+			return nil, err
+		}
+		for k, values := range callHeaders {
 			for _, v := range values {
 				req.Header.Add(k, v)
 			}
 		}
-		if len(body) > 0 {
-			req.Header.Set("Content-Type", "application/json")
+		if len(body) > 0 && contentType != "" {
+			req.Header.Set("Content-Type", contentType)
 		}
 		if p.generateID != nil {
 			req.Header.Set("x-request-id", p.generateID())

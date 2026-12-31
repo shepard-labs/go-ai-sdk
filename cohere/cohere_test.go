@@ -62,7 +62,7 @@ func TestProviderAuthHeadersAndMissingKey(t *testing.T) {
 	if req.URL.String() != "https://example.test/v2/chat" {
 		t.Fatalf("url = %s", req.URL.String())
 	}
-	if req.Header.Get("Authorization") != "Bearer key" || req.Header.Get("User-Agent") != "ai-sdk-go/cohere/"+Version || req.Header.Get("Content-Type") != "application/json" || req.Header.Get("x-request-id") != "req-id" || req.Header.Get("x-custom") != "call" {
+	if req.Header.Get("Authorization") != "Bearer key" || req.Header.Get("User-Agent") != "ai-sdk-cohere/"+Version || req.Header.Get("Content-Type") != "application/json" || req.Header.Get("x-request-id") != "req-id" || req.Header.Get("x-custom") != "call" {
 		t.Fatalf("unexpected headers: %#v", req.Header)
 	}
 	if p.Name() != "cohere" || p.LanguageModel("m").Provider() != "cohere.chat" || p.EmbeddingModel("e").Provider() != "cohere.textEmbedding" || p.RerankingModel("r").Provider() != "cohere.reranking" {

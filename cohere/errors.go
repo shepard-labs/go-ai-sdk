@@ -55,6 +55,18 @@ type InvalidPromptError struct{ Message string }
 
 func (e InvalidPromptError) Error() string { return "cohere: invalid prompt: " + e.Message }
 
+type InvalidArgumentError struct {
+	Argument string
+	Message  string
+}
+
+func (e InvalidArgumentError) Error() string {
+	if e.Argument != "" {
+		return "cohere: invalid argument " + e.Argument + ": " + e.Message
+	}
+	return "cohere: invalid argument: " + e.Message
+}
+
 type InvalidResponseDataError struct {
 	Message string
 	Data    any

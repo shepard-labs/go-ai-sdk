@@ -1,6 +1,7 @@
 package cohere
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 
 const (
 	defaultBaseURL                    = "https://api.cohere.com/v2"
+	userAgent                         = "ai-sdk-cohere/" + Version
 	defaultMaxResponseBodyBytes int64 = 32 << 20
 	defaultMaxErrorBodyBytes    int64 = 1 << 20
 )
@@ -40,6 +42,11 @@ type ProviderSettings struct {
 	Retry                 *RetryOptions
 	MaxResponseBodyBytes  int64
 	MaxErrorResponseBytes int64
+	// APIKeyResolver, when set, is called before each request to resolve
+	// the API key (supporting async credential lookup and key rotation),
+	// overriding the static APIKey header. An explicit Authorization
+	// header in Headers or per-request still wins over the resolved key.
+	APIKeyResolver func(ctx context.Context) (string, error)
 }
 
 var Cohere Provider = CreateCohere(ProviderSettings{})
@@ -52,8 +59,12 @@ type cohereProvider struct {
 	logger                                      Logger
 	retry                                       RetryOptions
 	maxResponseBodyBytes, maxErrorResponseBytes int64
+	apiKeyResolver                              func(ctx context.Context) (string, error)
+	explicitAuthHeader                          bool
 	err                                         error
 }
+
+var _ Provider = (*cohereProvider)(nil)
 
 func CreateCohere(settings ProviderSettings) Provider {
 	base := strings.TrimRight(settings.BaseURL, "/")
@@ -64,25 +75,56 @@ func CreateCohere(settings ProviderSettings) Provider {
 	if key == "" {
 		key = os.Getenv("COHERE_API_KEY")
 	}
-	p := &cohereProvider{baseURL: base, apiKey: key, headers: cloneHeader(settings.Headers), fetch: settings.Fetch, generateID: settings.GenerateID, logger: settings.Logger, retry: defaultRetryOptions(settings.Retry), maxResponseBodyBytes: maxPositiveOrDefault(settings.MaxResponseBodyBytes, defaultMaxResponseBodyBytes), maxErrorResponseBytes: maxPositiveOrDefault(settings.MaxErrorResponseBytes, defaultMaxErrorBodyBytes)}
+	headers := http.Header{}
+	if key != "" {
+		headers.Set("Authorization", "Bearer "+key)
+	}
+	headers.Set("User-Agent", userAgent)
+	explicitAuthHeader := false
+	for k, values := range settings.Headers {
+		if len(values) == 0 {
+			continue
+		}
+		if strings.EqualFold(k, "Authorization") {
+			hasNonBlank := false
+			for _, v := range values {
+				if strings.TrimSpace(v) != "" {
+					hasNonBlank = true
+					break
+				}
+			}
+			if !hasNonBlank {
+				continue
+			}
+			explicitAuthHeader = true
+		}
+		headers.Del(k)
+		for _, v := range values {
+			headers.Add(k, v)
+		}
+	}
+	p := &cohereProvider{
+		baseURL:               base,
+		apiKey:                key,
+		headers:               headers,
+		fetch:                 settings.Fetch,
+		generateID:            settings.GenerateID,
+		logger:                settings.Logger,
+		retry:                 defaultRetryOptions(settings.Retry),
+		maxResponseBodyBytes:  maxPositiveOrDefault(settings.MaxResponseBodyBytes, defaultMaxResponseBodyBytes),
+		maxErrorResponseBytes: maxPositiveOrDefault(settings.MaxErrorResponseBytes, defaultMaxErrorBodyBytes),
+		apiKeyResolver:        settings.APIKeyResolver,
+		explicitAuthHeader:    explicitAuthHeader,
+	}
 	if p.logger == nil {
 		p.logger = noopLogger{}
 	}
 	if p.fetch == nil {
 		p.fetch = defaultHTTPClient()
 	}
-	if key == "" {
+	if key == "" && settings.APIKeyResolver == nil && !explicitAuthHeader {
 		p.err = ErrMissingAPIKey
-	} else {
-		p.headers.Set("Authorization", "Bearer "+key)
 	}
-	for k, values := range settings.Headers {
-		p.headers.Del(k)
-		for _, v := range values {
-			p.headers.Add(k, v)
-		}
-	}
-	p.headers.Set("User-Agent", "ai-sdk-go/cohere/"+Version)
 	return p
 }
 
@@ -104,8 +146,14 @@ func (p *cohereProvider) RerankingModel(modelID string) RerankingModel {
 	return &cohereRerankingModel{provider: p, modelID: modelID}
 }
 func (p *cohereProvider) Reranking(modelID string) RerankingModel { return p.RerankingModel(modelID) }
-func (p *cohereProvider) Name() string                            { return "cohere" }
-func (p *cohereProvider) Err() error                              { return p.err }
+func (p *cohereProvider) TranscriptionModel(modelID string) TranscriptionModel {
+	return &cohereTranscriptionModel{provider: p, modelID: modelID}
+}
+func (p *cohereProvider) Transcription(modelID string) TranscriptionModel {
+	return p.TranscriptionModel(modelID)
+}
+func (p *cohereProvider) Name() string { return "cohere" }
+func (p *cohereProvider) Err() error   { return p.err }
 
 type cohereChatLanguageModel struct {
 	provider *cohereProvider
@@ -123,10 +171,14 @@ type cohereEmbeddingModel struct {
 	modelID  string
 }
 
-func (m *cohereEmbeddingModel) ModelID() string             { return m.modelID }
-func (m *cohereEmbeddingModel) Provider() string            { return "cohere.textEmbedding" }
-func (m *cohereEmbeddingModel) MaxEmbeddingsPerCall() int   { return 96 }
-func (m *cohereEmbeddingModel) SupportsParallelCalls() bool { return true }
+func (m *cohereEmbeddingModel) ModelID() string  { return m.modelID }
+func (m *cohereEmbeddingModel) Provider() string { return "cohere.textEmbedding" }
+func (m *cohereEmbeddingModel) MaxEmbeddingsPerCall() int {
+	return embeddingModelDefaults(m.modelID).MaxEmbeddingsPerCall
+}
+func (m *cohereEmbeddingModel) SupportsParallelCalls() bool {
+	return embeddingModelDefaults(m.modelID).SupportsParallelCalls
+}
 
 type cohereRerankingModel struct {
 	provider *cohereProvider
@@ -135,6 +187,14 @@ type cohereRerankingModel struct {
 
 func (m *cohereRerankingModel) ModelID() string  { return m.modelID }
 func (m *cohereRerankingModel) Provider() string { return "cohere.reranking" }
+
+type cohereTranscriptionModel struct {
+	provider *cohereProvider
+	modelID  string
+}
+
+func (m *cohereTranscriptionModel) ModelID() string  { return m.modelID }
+func (m *cohereTranscriptionModel) Provider() string { return "cohere.transcription" }
 
 func defaultRetryOptions(opts *RetryOptions) RetryOptions {
 	r := RetryOptions{MaxRetries: 2, BaseDelay: 200 * time.Millisecond, MaxDelay: 2 * time.Second, Jitter: true}

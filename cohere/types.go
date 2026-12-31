@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const Version = "3.0.36"
+const Version = "4.0.104"
 
 type Provider interface {
 	Model(modelID string) LanguageModel
@@ -19,6 +19,8 @@ type Provider interface {
 	TextEmbedding(modelID string) EmbeddingModel
 	RerankingModel(modelID string) RerankingModel
 	Reranking(modelID string) RerankingModel
+	Transcription(modelID string) TranscriptionModel
+	TranscriptionModel(modelID string) TranscriptionModel
 	Name() string
 	Err() error
 }
@@ -45,9 +47,16 @@ type RerankingModel interface {
 	DoRerank(ctx context.Context, opts RerankOptions) (*RerankResult, error)
 }
 
+type TranscriptionModel interface {
+	ModelID() string
+	Provider() string
+	DoGenerate(ctx context.Context, opts TranscriptionOptions) (*TranscriptionResult, error)
+}
+
 type CohereChatLanguageModel = cohereChatLanguageModel
 type CohereEmbeddingModel = cohereEmbeddingModel
 type CohereRerankingModel = cohereRerankingModel
+type CohereTranscriptionModel = cohereTranscriptionModel
 
 type Message interface{ IsMessage() }
 type UserContent interface{ IsUserContent() }
@@ -157,6 +166,7 @@ type GenerateOptions struct {
 	FrequencyPenalty *float64
 	PresencePenalty  *float64
 	Seed             *int
+	Reasoning        string
 	Headers          http.Header
 	ProviderOptions  ProviderOptions
 }
@@ -168,8 +178,19 @@ type StreamOptions struct {
 
 type EmbedOptions struct {
 	Values          []string
+	Dimensions      *int
 	Headers         http.Header
 	ProviderOptions ProviderOptions
+}
+
+type TranscriptionOptions struct {
+	Audio                  []byte
+	AudioBase64            string
+	MediaType              string
+	Filename               string
+	TimestampGranularities []string
+	Headers                http.Header
+	ProviderOptions        ProviderOptions
 }
 
 type RerankOptions struct {
@@ -250,9 +271,59 @@ type EmbedResult struct {
 	Response         ResponseMetadata
 }
 type RerankResult struct {
-	Ranking  []RankedDocument
-	Warnings []Warning
-	Response ResponseMetadata
+	Ranking          []RankedDocument
+	Warnings         []Warning
+	ProviderMetadata ProviderMetadata
+	Response         ResponseMetadata
+}
+
+type TranscriptionResult struct {
+	Text             string
+	Segments         []TranscriptionSegment
+	Words            []TranscriptionSegment
+	Language         string
+	Duration         *float64
+	Warnings         []Warning
+	ProviderMetadata ProviderMetadata
+	Request          RequestMetadata
+	Response         ResponseMetadata
+}
+
+type TranscriptionSegment struct {
+	Text        string
+	StartSecond float64
+	EndSecond   float64
+}
+
+type CohereBilledUnits struct {
+	InputTokens     *int `json:"inputTokens,omitempty"`
+	OutputTokens    *int `json:"outputTokens,omitempty"`
+	SearchUnits     *int `json:"searchUnits,omitempty"`
+	Classifications *int `json:"classifications,omitempty"`
+}
+
+type CohereLogprob struct {
+	Text     *string   `json:"text,omitempty"`
+	TokenIDs []int     `json:"token_ids,omitempty"`
+	Logprobs []float64 `json:"logprobs,omitempty"`
+}
+
+type CohereCitationSource struct {
+	Type       *string        `json:"type,omitempty"`
+	ID         *string        `json:"id,omitempty"`
+	Document   map[string]any `json:"document,omitempty"`
+	ToolOutput map[string]any `json:"tool_output,omitempty"`
+}
+
+type CohereRerankingRelevantSpan struct {
+	Start int     `json:"start"`
+	End   int     `json:"end"`
+	Score float64 `json:"score"`
+}
+
+type CohereRerankingDocumentSpans struct {
+	Index int                           `json:"index"`
+	Spans []CohereRerankingRelevantSpan `json:"spans"`
 }
 
 type RequestMetadata struct {
@@ -305,6 +376,7 @@ type StreamToolInputStart struct{ ID, ToolName string }
 type StreamToolInputDelta struct{ ID, Delta string }
 type StreamToolInputEnd struct{ ID string }
 type StreamToolCall struct{ ToolCallContent }
+type StreamSource struct{ SourceContent }
 type StreamFinish struct {
 	FinishReason     FinishReason
 	Usage            Usage
@@ -331,6 +403,7 @@ func (StreamToolInputDelta) IsStreamPart()   {}
 func (StreamToolInputDelta) IsDelta()        {}
 func (StreamToolInputEnd) IsStreamPart()     {}
 func (StreamToolCall) IsStreamPart()         {}
+func (StreamSource) IsStreamPart()           {}
 func (StreamFinish) IsStreamPart()           {}
 func (StreamError) IsStreamPart()            {}
 func (StreamRaw) IsStreamPart()              {}
