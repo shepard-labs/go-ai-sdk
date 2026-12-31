@@ -80,7 +80,7 @@ func TestHTTPHeadersURLAndRequestID(t *testing.T) {
 	if got := req.Header.Get("X-Provider"); got != "call" {
 		t.Fatalf("X-Provider = %q", got)
 	}
-	if got := req.Header.Get("User-Agent"); got != "ai-sdk-go/openai-compatible/"+Version {
+	if got := req.Header.Get("User-Agent"); got != "ai-sdk-go-openai-compatible/"+Version {
 		t.Fatalf("User-Agent = %q", got)
 	}
 	if got := req.Header.Get("x-request-id"); got != "req-id" {
@@ -213,5 +213,326 @@ func TestRequestURLReplacesBaseURLQuery(t *testing.T) {
 	}
 	if u.Query().Get("old") != "" || u.Query().Get("new") != "2" {
 		t.Fatalf("query = %q", u.RawQuery)
+	}
+}
+
+func TestHTTPDynamicAPIKeyAndHeadersResolver(t *testing.T) {
+	t.Run("APIKeyResolver precedence and layering order", func(t *testing.T) {
+		f := &recordingFetcher{responses: []*http.Response{response(200, `{}`)}}
+		p := CreateOpenAICompatible(ProviderSettings{
+			BaseURL: "https://example.test/v1",
+			Name:    "acme",
+			APIKey:  "static-key",
+			APIKeyResolver: func(context.Context) (string, error) {
+				return "dynamic-key", nil
+			},
+			Headers: http.Header{
+				"X-Layer":  []string{"static"},
+				"X-Static": []string{"s"},
+			},
+			HeadersResolver: func(context.Context) (http.Header, error) {
+				return http.Header{
+					"X-Layer":   []string{"dynamic"},
+					"X-Dynamic": []string{"d"},
+				}, nil
+			},
+			Fetch: f,
+			Retry: &RetryOptions{MaxRetries: 0},
+		}).(*openAICompatibleProvider)
+
+		_, err := p.executeJSON(context.Background(), endpointChatCompletions, []byte(`{}`), http.Header{
+			"X-Layer": []string{"per-call"},
+		})
+		if err != nil {
+			t.Fatalf("executeJSON error = %v", err)
+		}
+		req := f.requests[0]
+		if got := req.Header.Get("Authorization"); got != "Bearer dynamic-key" {
+			t.Fatalf("Authorization = %q, want Bearer dynamic-key", got)
+		}
+		if got := req.Header.Get("X-Static"); got != "s" {
+			t.Fatalf("X-Static = %q, want s", got)
+		}
+		if got := req.Header.Get("X-Dynamic"); got != "d" {
+			t.Fatalf("X-Dynamic = %q, want d", got)
+		}
+		if got := req.Header.Get("X-Layer"); got != "per-call" {
+			t.Fatalf("X-Layer = %q, want per-call", got)
+		}
+		if got := req.Header.Get("User-Agent"); got != "ai-sdk-go-openai-compatible/"+Version {
+			t.Fatalf("User-Agent = %q", got)
+		}
+	})
+
+	t.Run("empty APIKeyResolver omits Authorization even when static APIKey is set", func(t *testing.T) {
+		f := &recordingFetcher{responses: []*http.Response{response(200, `{}`)}}
+		p := CreateOpenAICompatible(ProviderSettings{
+			BaseURL: "https://example.test/v1",
+			Name:    "acme",
+			APIKey:  "static-key",
+			APIKeyResolver: func(context.Context) (string, error) {
+				return "", nil
+			},
+			Fetch: f,
+			Retry: &RetryOptions{MaxRetries: 0},
+		}).(*openAICompatibleProvider)
+
+		if _, err := p.executeJSON(context.Background(), endpointChatCompletions, []byte(`{}`), nil); err != nil {
+			t.Fatalf("executeJSON error = %v", err)
+		}
+		if got := f.requests[0].Header.Get("Authorization"); got != "" {
+			t.Fatalf("Authorization = %q, want empty", got)
+		}
+	})
+
+	t.Run("rotating credentials across retries in buffered and stream", func(t *testing.T) {
+		for _, stream := range []bool{false, true} {
+			name := "buffered"
+			if stream {
+				name = "stream"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := &recordingFetcher{
+					responses: []*http.Response{
+						response(500, `{"error":{"message":"retry"}}`),
+						response(200, `{}`),
+					},
+				}
+				attempt := 0
+				p := CreateOpenAICompatible(ProviderSettings{
+					BaseURL: "https://example.test/v1",
+					Name:    "acme",
+					APIKeyResolver: func(context.Context) (string, error) {
+						attempt++
+						if attempt == 1 {
+							return "tok-1", nil
+						}
+						return "tok-2", nil
+					},
+					HeadersResolver: func(context.Context) (http.Header, error) {
+						if attempt == 1 {
+							return http.Header{"X-Attempt": []string{"1"}}, nil
+						}
+						return http.Header{"X-Attempt": []string{"2"}}, nil
+					},
+					Fetch: f,
+					Retry: &RetryOptions{MaxRetries: 1, BaseDelay: time.Nanosecond, MaxDelay: time.Nanosecond},
+				}).(*openAICompatibleProvider)
+
+				if stream {
+					resp, err := p.executeStream(context.Background(), endpointChatCompletions, []byte(`{}`), nil)
+					if err != nil {
+						t.Fatalf("executeStream error = %v", err)
+					}
+					_ = resp.Body.Close()
+				} else {
+					if _, err := p.executeJSON(context.Background(), endpointChatCompletions, []byte(`{}`), nil); err != nil {
+						t.Fatalf("executeJSON error = %v", err)
+					}
+				}
+				if f.calls != 2 {
+					t.Fatalf("calls = %d, want 2", f.calls)
+				}
+				if got := f.requests[0].Header.Get("Authorization"); got != "Bearer tok-1" {
+					t.Fatalf("attempt 1 Authorization = %q, want Bearer tok-1", got)
+				}
+				if got := f.requests[1].Header.Get("Authorization"); got != "Bearer tok-2" {
+					t.Fatalf("attempt 2 Authorization = %q, want Bearer tok-2", got)
+				}
+				if got := f.requests[0].Header.Get("X-Attempt"); got != "1" {
+					t.Fatalf("attempt 1 X-Attempt = %q, want 1", got)
+				}
+				if got := f.requests[1].Header.Get("X-Attempt"); got != "2" {
+					t.Fatalf("attempt 2 X-Attempt = %q, want 2", got)
+				}
+			})
+		}
+	})
+
+	t.Run("resolver errors fail immediately without retry", func(t *testing.T) {
+		keySentinel := errors.New("key vault unavailable")
+		hdrSentinel := errors.New("header signer unavailable")
+
+		for _, tc := range []struct {
+			name    string
+			keyFn   APIKeyResolver
+			hdrFn   HeadersResolver
+			wantErr error
+		}{
+			{
+				name:    "api key resolver error",
+				keyFn:   func(context.Context) (string, error) { return "", keySentinel },
+				wantErr: keySentinel,
+			},
+			{
+				name:    "headers resolver error",
+				hdrFn:   func(context.Context) (http.Header, error) { return nil, hdrSentinel },
+				wantErr: hdrSentinel,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				keyCalls := 0
+				hdrCalls := 0
+				f := &recordingFetcher{}
+				var wrappedKey APIKeyResolver
+				if tc.keyFn != nil {
+					wrappedKey = func(ctx context.Context) (string, error) {
+						keyCalls++
+						return tc.keyFn(ctx)
+					}
+				}
+				var wrappedHdr HeadersResolver
+				if tc.hdrFn != nil {
+					wrappedHdr = func(ctx context.Context) (http.Header, error) {
+						hdrCalls++
+						return tc.hdrFn(ctx)
+					}
+				}
+				p := CreateOpenAICompatible(ProviderSettings{
+					BaseURL:         "https://example.test/v1",
+					Name:            "acme",
+					APIKeyResolver:  wrappedKey,
+					HeadersResolver: wrappedHdr,
+					Fetch:           f,
+					Retry:           &RetryOptions{MaxRetries: 3, BaseDelay: time.Nanosecond, MaxDelay: time.Nanosecond},
+				}).(*openAICompatibleProvider)
+
+				_, err := p.executeJSON(context.Background(), endpointChatCompletions, []byte(`{}`), nil)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("executeJSON err = %v, want %v", err, tc.wantErr)
+				}
+				_, err = p.executeStream(context.Background(), endpointChatCompletions, []byte(`{}`), nil)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("executeStream err = %v, want %v", err, tc.wantErr)
+				}
+				if f.calls != 0 {
+					t.Fatalf("fetch calls = %d, want 0", f.calls)
+				}
+				if tc.keyFn != nil && keyCalls != 2 {
+					t.Fatalf("keyCalls = %d, want 2 (1 per call, no retries)", keyCalls)
+				}
+				if tc.hdrFn != nil && hdrCalls != 2 {
+					t.Fatalf("hdrCalls = %d, want 2 (1 per call, no retries)", hdrCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("non-canonical user-agent preserved on provider headers and request with APIKeyResolver", func(t *testing.T) {
+		f := &recordingFetcher{responses: []*http.Response{response(200, `{}`)}}
+		p := CreateOpenAICompatible(ProviderSettings{
+			BaseURL: "https://example.test/v1",
+			Name:    "acme",
+			APIKeyResolver: func(context.Context) (string, error) {
+				return "dyn-key", nil
+			},
+			Headers: http.Header{
+				"user-agent": []string{"custom-agent/2.0"},
+			},
+			Fetch: f,
+			Retry: &RetryOptions{MaxRetries: 0},
+		}).(*openAICompatibleProvider)
+
+		if got := p.headers.Get("User-Agent"); got != "custom-agent/2.0" {
+			t.Fatalf("p.headers.Get(User-Agent) = %q, want custom-agent/2.0", got)
+		}
+		if _, err := p.executeJSON(context.Background(), endpointChatCompletions, []byte(`{}`), nil); err != nil {
+			t.Fatalf("executeJSON error = %v", err)
+		}
+		if got := f.requests[0].Header.Get("User-Agent"); got != "custom-agent/2.0" {
+			t.Fatalf("request User-Agent = %q, want custom-agent/2.0", got)
+		}
+		if got := f.requests[0].Header.Get("Authorization"); got != "Bearer dyn-key" {
+			t.Fatalf("request Authorization = %q, want Bearer dyn-key", got)
+		}
+	})
+
+	t.Run("static Authorization header wins without invoking APIKeyResolver", func(t *testing.T) {
+		resolverCalls := 0
+		f := &recordingFetcher{responses: []*http.Response{response(200, `{}`)}}
+		p := CreateOpenAICompatible(ProviderSettings{
+			BaseURL: "https://example.test/v1",
+			Name:    "acme",
+			APIKeyResolver: func(context.Context) (string, error) {
+				resolverCalls++
+				return "dyn-key", nil
+			},
+			Headers: http.Header{
+				"authorization": []string{"Custom static-token"},
+			},
+			Fetch: f,
+			Retry: &RetryOptions{MaxRetries: 0},
+		}).(*openAICompatibleProvider)
+
+		if _, err := p.executeJSON(context.Background(), endpointChatCompletions, []byte(`{}`), nil); err != nil {
+			t.Fatalf("executeJSON error = %v", err)
+		}
+		if resolverCalls != 0 {
+			t.Fatalf("APIKeyResolver called %d times, want 0 when static Authorization is set", resolverCalls)
+		}
+		if got := f.requests[0].Header.Get("Authorization"); got != "Custom static-token" {
+			t.Fatalf("Authorization = %q, want Custom static-token", got)
+		}
+	})
+
+	t.Run("per-call nil User-Agent restores defaultUserAgent", func(t *testing.T) {
+		f := &recordingFetcher{responses: []*http.Response{response(200, `{}`)}}
+		p := CreateOpenAICompatible(ProviderSettings{
+			BaseURL: "https://example.test/v1",
+			Name:    "acme",
+			Fetch:   f,
+			Retry:   &RetryOptions{MaxRetries: 0},
+		}).(*openAICompatibleProvider)
+
+		if _, err := p.executeJSON(context.Background(), endpointChatCompletions, []byte(`{}`), http.Header{"User-Agent": nil}); err != nil {
+			t.Fatalf("executeJSON error = %v", err)
+		}
+		if got := f.requests[0].Header.Get("User-Agent"); got != defaultUserAgent {
+			t.Fatalf("User-Agent = %q, want %q", got, defaultUserAgent)
+		}
+	})
+}
+
+func TestHTTPDoesNotRetryContextErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "context.Canceled", err: context.Canceled},
+		{name: "context.DeadlineExceeded", err: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if shouldRetry(nil, tc.err) {
+				t.Fatalf("shouldRetry(nil, %v) = true, want false", tc.err)
+			}
+			for _, stream := range []bool{false, true} {
+				mode := "buffered"
+				if stream {
+					mode = "stream"
+				}
+				t.Run(mode, func(t *testing.T) {
+					f := &recordingFetcher{errors: []error{tc.err, tc.err, tc.err}}
+					p := CreateOpenAICompatible(ProviderSettings{
+						BaseURL: "https://example.test/v1",
+						Name:    "acme",
+						Fetch:   f,
+						Retry:   &RetryOptions{MaxRetries: 3, BaseDelay: time.Nanosecond, MaxDelay: time.Nanosecond},
+					}).(*openAICompatibleProvider)
+
+					var err error
+					if stream {
+						_, err = p.executeStream(context.Background(), endpointChatCompletions, []byte(`{}`), nil)
+					} else {
+						_, err = p.executeJSON(context.Background(), endpointChatCompletions, []byte(`{}`), nil)
+					}
+					if !errors.Is(err, tc.err) {
+						t.Fatalf("err = %v, want %v", err, tc.err)
+					}
+					if f.calls != 1 {
+						t.Fatalf("fetch calls = %d, want 1 (no retries on %v)", f.calls, tc.err)
+					}
+				})
+			}
+		})
 	}
 }

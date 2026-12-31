@@ -444,25 +444,39 @@ func TestChatStreamMissingToolCallIndexUsesCurrentCount(t *testing.T) {
 	}
 }
 
-func TestChatStreamNewToolCallMissingIDErrors(t *testing.T) {
+func TestChatStreamNewToolCallMissingIDGeneratesID(t *testing.T) {
 	f := &recordingFetcher{responses: []*http.Response{sseResponse(sse().
-		add(`{"id":"chat-1","created":10,"model":"gpt","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"{}"}}]}}]}`).
+		add(`{"id":"chat-1","created":10,"model":"gpt","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`).
 		done().build())}}
-	p := CreateOpenAICompatible(ProviderSettings{BaseURL: "https://example.test", Name: "acme", Fetch: f, Retry: &RetryOptions{MaxRetries: 0}})
+	p := CreateOpenAICompatible(ProviderSettings{
+		BaseURL:    "https://example.test",
+		Name:       "acme",
+		Fetch:      f,
+		Retry:      &RetryOptions{MaxRetries: 0},
+		GenerateID: func() string { return "generated-id-1" },
+	})
 	result, _ := p.Chat("m").DoStream(context.Background(), StreamOptions{GenerateOptions: GenerateOptions{Messages: []Message{UserMessage{Content: []UserContent{TextContent{Text: "hello"}}}}}})
 	parts := collectStream(result.Stream)
-	var streamErr *StreamError
+	var toolCall *StreamToolCall
+	var finish *StreamFinish
 	for i := range parts {
-		if e, ok := parts[i].(StreamError); ok {
-			streamErr = &e
+		switch p := parts[i].(type) {
+		case StreamError:
+			t.Fatalf("unexpected StreamError: %v", p.Err)
+		case StreamToolCall:
+			toolCall = &p
+		case StreamFinish:
+			finish = &p
 		}
 	}
-	if streamErr == nil {
-		t.Fatal("no StreamError for missing tool call ID")
+	if toolCall == nil {
+		t.Fatal("no StreamToolCall emitted for tool call with missing id")
 	}
-	inv, ok := streamErr.Err.(InvalidResponseDataError)
-	if !ok || inv.Message != "Expected 'id' to be a string." {
-		t.Fatalf("error = %v", streamErr.Err)
+	if toolCall.ToolCallID != "generated-id-1" || toolCall.ToolName != "weather" || string(toolCall.Input) != "{}" {
+		t.Fatalf("toolCall = %+v", toolCall)
+	}
+	if finish == nil || finish.FinishReason.Unified != "tool-calls" {
+		t.Fatalf("finish = %#v, want tool-calls", finish)
 	}
 }
 

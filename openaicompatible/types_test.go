@@ -67,5 +67,42 @@ func TestPublicTypesAndMarkers(t *testing.T) {
 	_ = InvalidPromptError{}
 	_ = InvalidResponseDataError{}
 	_ = TooManyEmbeddingValuesForCallError{}
+	_ = NoSuchProviderReferenceError{}
+	_ = FileReference{Reference: map[string]string{"acme": "file-1"}}
+	_ = InlineTextData{Text: "hello"}
+	_ = ImageUsage{}
+	_ = ImageOptions{}
+	_ = PromptTokensDetails{}
+	_ = PreparedChatRequest{}
+	var _ APIKeyResolver
+	var _ HeadersResolver
+	var _ MapReasoningFunc
+
+	opts := GenerateOptions{Reasoning: ReasoningHigh}
+	if opts.Reasoning != "high" {
+		t.Fatalf("Reasoning = %q, want high", opts.Reasoning)
+	}
+	imgRes := ImageGenerateResult{
+		ImageBytes: [][]byte{[]byte("png")},
+		Usage:      &ImageUsage{},
+	}
+	if len(imgRes.ImageBytes) != 1 || imgRes.Usage == nil {
+		t.Fatalf("ImageGenerateResult = %#v", imgRes)
+	}
+	efforts := map[ReasoningEffort]string{
+		ReasoningNone:            "none",
+		ReasoningMinimal:         "minimal",
+		ReasoningLow:             "low",
+		ReasoningMedium:          "medium",
+		ReasoningHigh:            "high",
+		ReasoningXHigh:           "xhigh",
+		ReasoningMax:             "max",
+		ReasoningProviderDefault: "provider-default",
+	}
+	for got, want := range efforts {
+		if string(got) != want {
+			t.Fatalf("ReasoningEffort = %q, want %q", got, want)
+		}
+	}
 	t.Log("public type surface compiles")
 }

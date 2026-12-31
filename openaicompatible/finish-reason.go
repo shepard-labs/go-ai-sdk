@@ -15,4 +15,11 @@ func finishReasonFromOpenAI(raw string) FinishReason {
 	}
 }
 
+func finishReasonFromOpenAIWithRefusal(raw string, hasRefusal bool) FinishReason {
+	if raw == "stop" && hasRefusal {
+		return FinishReason{Unified: "content-filter", Raw: raw}
+	}
+	return finishReasonFromOpenAI(raw)
+}
+
 func errorFinishReason() FinishReason { return FinishReason{Unified: "error", Raw: "error"} }

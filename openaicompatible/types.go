@@ -173,6 +173,51 @@ type ToolResultOutput struct {
 	Reason string
 }
 
+// ReasoningEffort is a provider-neutral reasoning effort level. String values
+// match llm.ReasoningEffort and anthropic.ReasoningEffort so callers can
+// convert between them directly.
+type ReasoningEffort string
+
+const (
+	ReasoningNone            ReasoningEffort = "none"
+	ReasoningMinimal         ReasoningEffort = "minimal"
+	ReasoningLow             ReasoningEffort = "low"
+	ReasoningMedium          ReasoningEffort = "medium"
+	ReasoningHigh            ReasoningEffort = "high"
+	ReasoningXHigh           ReasoningEffort = "xhigh"
+	ReasoningMax             ReasoningEffort = "max"
+	ReasoningProviderDefault ReasoningEffort = "provider-default"
+)
+
+// APIKeyResolver dynamically resolves an API key per HTTP request attempt.
+type APIKeyResolver func(ctx context.Context) (string, error)
+
+// HeadersResolver dynamically resolves additional HTTP headers per request attempt.
+type HeadersResolver func(ctx context.Context) (http.Header, error)
+
+// MapReasoningFunc maps a provider-neutral [ReasoningEffort] to a
+// provider-specific reasoning_effort wire value, optionally appending warnings.
+type MapReasoningFunc func(reasoning ReasoningEffort, warnings *[]Warning) string
+
+// FileReference carries provider-uploaded file references (e.g. file_id) keyed
+// by provider name for use in [FileContent.Data].
+type FileReference struct {
+	Reference map[string]string
+}
+
+// InlineTextData carries inline UTF-8 text content for text/* [FileContent.Data]
+// parts without requiring base64 encoding.
+type InlineTextData struct {
+	Text string
+}
+
+// PreparedChatRequest holds the serialized request body and any pre-flight
+// warnings produced while building a chat completion request.
+type PreparedChatRequest struct {
+	Body     map[string]any
+	Warnings []Warning
+}
+
 // GenerateOptions carries all parameters for a non-streaming chat or completion
 // generate call.
 type GenerateOptions struct {
@@ -189,6 +234,7 @@ type GenerateOptions struct {
 	FrequencyPenalty *float64
 	PresencePenalty  *float64
 	Seed             *int
+	Reasoning        ReasoningEffort
 	Headers          http.Header
 	ProviderOptions  ProviderOptions
 }
@@ -288,12 +334,21 @@ type EmbedResult struct {
 	Response         ResponseMetadata
 }
 
+// ImageUsage holds token usage reported by an image generation or edit call.
+type ImageUsage struct {
+	InputTokens  *int
+	OutputTokens *int
+	TotalTokens  *int
+}
+
 // ImageGenerateResult is the result of an [ImageModel.DoGenerate] call.
 type ImageGenerateResult struct {
-	Images   []string
-	Warnings []Warning
-	Request  RequestMetadata
-	Response ImageResponseMetadata
+	Images     []string
+	ImageBytes [][]byte
+	Usage      *ImageUsage
+	Warnings   []Warning
+	Request    RequestMetadata
+	Response   ImageResponseMetadata
 }
 
 type RequestMetadata struct {
@@ -442,6 +497,15 @@ type EmbeddingOptions struct {
 	User       string
 }
 
+// ImageOptions carries recognized typed provider options for image model calls.
+type ImageOptions struct {
+	Size              string
+	Quality           string
+	OutputFormat      string
+	OutputCompression *int
+	Background        string
+}
+
 type MetadataExtractor interface {
 	ExtractMetadata(raw []byte, decoded map[string]any) (ProviderMetadata, error)
 	CreateStreamExtractor() StreamMetadataExtractor
@@ -452,11 +516,17 @@ type StreamMetadataExtractor interface {
 	BuildMetadata() ProviderMetadata
 }
 
+// PromptTokensDetails holds detailed prompt token counts reported by the provider.
+type PromptTokensDetails struct {
+	CachedTokens     *int
+	CacheWriteTokens *int
+}
+
 type OpenAICompatibleTokenUsage struct {
 	PromptTokens            *int
 	CompletionTokens        *int
 	TotalTokens             *int
-	PromptTokensDetails     *struct{ CachedTokens *int }
+	PromptTokensDetails     *PromptTokensDetails
 	CompletionTokensDetails *struct {
 		ReasoningTokens          *int
 		AcceptedPredictionTokens *int

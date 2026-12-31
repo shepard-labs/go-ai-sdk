@@ -311,7 +311,7 @@ func TestChatGenerateResponseParsingMetadataUsageAndSupportedURLs(t *testing.T) 
 	if len(result.Content) != 3 {
 		t.Fatalf("content = %#v", result.Content)
 	}
-	if result.Content[0].(TextContent).Text != "text" || result.Content[1].(ReasoningContent).Text != "preferred" {
+	if result.Content[0].(ReasoningContent).Text != "preferred" || result.Content[1].(TextContent).Text != "text" {
 		t.Fatalf("content order = %#v", result.Content)
 	}
 	toolCall := result.Content[2].(ToolCallContent)

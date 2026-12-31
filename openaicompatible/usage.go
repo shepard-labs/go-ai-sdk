@@ -11,22 +11,31 @@ func defaultChatUsage(usage *OpenAICompatibleTokenUsage) Usage {
 	promptTokens := intValueOrZero(usage.PromptTokens)
 	completionTokens := intValueOrZero(usage.CompletionTokens)
 	cacheReadTokens := 0
+	var cacheWriteTokens *int
+	cacheWriteVal := 0
 	if usage.PromptTokensDetails != nil {
 		cacheReadTokens = intValueOrZero(usage.PromptTokensDetails.CachedTokens)
+		if usage.PromptTokensDetails.CacheWriteTokens != nil {
+			cacheWriteVal = *usage.PromptTokensDetails.CacheWriteTokens
+			cacheWriteTokens = intPtr(cacheWriteVal)
+		}
 	}
 	reasoningTokens := 0
 	if usage.CompletionTokensDetails != nil {
 		reasoningTokens = intValueOrZero(usage.CompletionTokensDetails.ReasoningTokens)
 	}
+	noCacheTokens := max(0, promptTokens-max(0, cacheReadTokens)-max(0, cacheWriteVal))
+	textTokens := max(0, completionTokens-reasoningTokens)
 	return Usage{
 		InputTokens: TokenCounts{
-			Total:     intPtr(promptTokens),
-			NoCache:   intPtr(promptTokens - cacheReadTokens),
-			CacheRead: intPtr(cacheReadTokens),
+			Total:      intPtr(promptTokens),
+			NoCache:    intPtr(noCacheTokens),
+			CacheRead:  intPtr(cacheReadTokens),
+			CacheWrite: cacheWriteTokens,
 		},
 		OutputTokens: OutputTokenCounts{
 			Total:     intPtr(completionTokens),
-			Text:      intPtr(completionTokens - reasoningTokens),
+			Text:      intPtr(textTokens),
 			Reasoning: intPtr(reasoningTokens),
 		},
 		Raw: cloneRawMessage(usage.Raw),

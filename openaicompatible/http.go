@@ -3,6 +3,7 @@ package openaicompatible
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"math/rand"
 	"net/http"
@@ -47,15 +48,59 @@ func (p *openAICompatibleProvider) requestURL(path string) (string, error) {
 	return u.String(), nil
 }
 
-func (p *openAICompatibleProvider) headersForCall(perCall http.Header) http.Header {
-	headers := cloneHeader(p.headers)
-	for k, values := range perCall {
-		headers.Del(k)
-		for _, v := range values {
-			headers.Add(k, v)
+// resolveRequestHeaders builds the canonicalized HTTP headers for a single
+// request attempt in precedence order:
+//  1. Authorization from APIKeyResolver (when set) or static APIKey, skipped
+//     when static ProviderSettings.Headers already sets a non-empty
+//     Authorization header (which would unconditionally overwrite it).
+//  2. Static ProviderSettings.Headers.
+//  3. Dynamic HeadersResolver headers.
+//  4. Per-call request headers.
+//  5. Default User-Agent when no non-empty User-Agent remains after merging.
+func (p *openAICompatibleProvider) resolveRequestHeaders(ctx context.Context, perCall http.Header) (http.Header, error) {
+	headers := http.Header{}
+
+	if p.staticHeaders.Get("Authorization") == "" {
+		var apiKey string
+		if p.apiKeyResolver != nil {
+			key, err := p.apiKeyResolver(ctx)
+			if err != nil {
+				return nil, err
+			}
+			apiKey = key
+		} else {
+			apiKey = p.apiKey
+		}
+		if apiKey != "" {
+			headers.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
-	return headers
+
+	mergeHeaders(headers, p.staticHeaders)
+
+	if p.headersResolver != nil {
+		dynamicHeaders, err := p.headersResolver(ctx)
+		if err != nil {
+			return nil, err
+		}
+		mergeHeaders(headers, dynamicHeaders)
+	}
+
+	mergeHeaders(headers, perCall)
+
+	if headers.Get("User-Agent") == "" {
+		headers.Set("User-Agent", defaultUserAgent)
+	}
+	return headers, nil
+}
+
+func mergeHeaders(dst, src http.Header) {
+	for k, values := range src {
+		dst.Del(k)
+		for _, v := range values {
+			dst.Add(k, v)
+		}
+	}
 }
 
 func (p *openAICompatibleProvider) executeJSON(ctx context.Context, path string, body []byte, perCall http.Header) (*apiResponse, error) {
@@ -78,11 +123,15 @@ func (p *openAICompatibleProvider) executeStream(ctx context.Context, path strin
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		headers, err := p.resolveRequestHeaders(ctx, perCall)
+		if err != nil {
+			return nil, err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
-		for k, values := range p.headersForCall(perCall) {
+		for k, values := range headers {
 			for _, v := range values {
 				req.Header.Add(k, v)
 			}
@@ -142,11 +191,15 @@ func (p *openAICompatibleProvider) executeBuffered(ctx context.Context, method, 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		headers, err := p.resolveRequestHeaders(ctx, perCall)
+		if err != nil {
+			return nil, err
+		}
 		req, err := http.NewRequestWithContext(ctx, method, requestURL, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
-		for k, values := range p.headersForCall(perCall) {
+		for k, values := range headers {
 			for _, v := range values {
 				req.Header.Add(k, v)
 			}
@@ -244,6 +297,9 @@ func readLimited(r io.Reader, limit int64) ([]byte, bool, error) {
 
 func shouldRetry(resp *http.Response, err error) bool {
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
 		return true
 	}
 	if resp == nil {

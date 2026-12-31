@@ -20,3 +20,24 @@ func TestFinishReasonMapping(t *testing.T) {
 		t.Fatalf("error finish = %#v", got)
 	}
 }
+
+func TestFinishReasonFromOpenAIWithRefusal(t *testing.T) {
+	cases := []struct {
+		raw        string
+		hasRefusal bool
+		want       FinishReason
+	}{
+		{"stop", true, FinishReason{Unified: "content-filter", Raw: "stop"}},
+		{"stop", false, FinishReason{Unified: "stop", Raw: "stop"}},
+		{"length", true, FinishReason{Unified: "length", Raw: "length"}},
+		{"tool_calls", true, FinishReason{Unified: "tool-calls", Raw: "tool_calls"}},
+		{"content_filter", true, FinishReason{Unified: "content-filter", Raw: "content_filter"}},
+		{"", true, FinishReason{Unified: "other", Raw: ""}},
+	}
+	for _, tc := range cases {
+		got := finishReasonFromOpenAIWithRefusal(tc.raw, tc.hasRefusal)
+		if got != tc.want {
+			t.Fatalf("finishReasonFromOpenAIWithRefusal(%q, %v) = %#v, want %#v", tc.raw, tc.hasRefusal, got, tc.want)
+		}
+	}
+}

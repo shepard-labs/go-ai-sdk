@@ -97,5 +97,5 @@
 // The package exports a [Version] constant used in the User-Agent header sent
 // with every request:
 //
-//	User-Agent: ai-sdk-go/openai-compatible/<Version>
+//	User-Agent: ai-sdk-go-openai-compatible/<Version>
 package openaicompatible

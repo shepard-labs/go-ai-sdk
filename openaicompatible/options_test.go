@@ -13,11 +13,11 @@ func TestOptionsMergeOrders(t *testing.T) {
 	if merged["a"] != 1 || merged["b"] != 2 || merged["c"] != 3 || merged["d"] != 4 || merged["shared"] != "camel" {
 		t.Fatalf("chat merged = %#v", merged)
 	}
-	if len(warnings) != 1 || warnings[0].Message != deprecatedProviderOptionsWarningMessage {
+	if len(warnings) != 1 || warnings[0].Type != "deprecated" || warnings[0].Message != deprecatedProviderOptionsWarningMessage {
 		t.Fatalf("warnings = %#v", warnings)
 	}
 	merged, warnings = mergeEmbeddingProviderOptions("my-provider", opts)
-	if merged["d"] != 4 || len(warnings) != 1 {
+	if merged["d"] != 4 || len(warnings) != 1 || warnings[0].Type != "deprecated" {
 		t.Fatalf("embedding merged = %#v warnings=%#v", merged, warnings)
 	}
 	completion := mergeCompletionProviderOptions("my-provider", opts)

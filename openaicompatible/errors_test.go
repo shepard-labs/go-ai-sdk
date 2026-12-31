@@ -65,3 +65,17 @@ func TestAPICallErrorUnwrap(t *testing.T) {
 		t.Fatalf("Unwrap did not expose cause")
 	}
 }
+
+func TestNoSuchProviderReferenceError(t *testing.T) {
+	var err error = NoSuchProviderReferenceError{
+		Provider:  "acme",
+		Reference: map[string]string{"other": "file_123"},
+	}
+	if !strings.Contains(err.Error(), "acme") || !strings.Contains(err.Error(), "openaicompatible") {
+		t.Fatalf("Error() = %q", err.Error())
+	}
+	var target NoSuchProviderReferenceError
+	if !errors.As(err, &target) || target.Provider != "acme" || target.Reference["other"] != "file_123" {
+		t.Fatalf("errors.As target = %#v", target)
+	}
+}

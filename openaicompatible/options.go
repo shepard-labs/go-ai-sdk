@@ -30,7 +30,7 @@ func mergeProviderOptions(name string, opts ProviderOptions, includeCompatibilit
 	}
 	if includeCompatibilityKeys {
 		if _, ok := opts["openai-compatible"]; ok {
-			warnings = append(warnings, Warning{Type: "other", Message: deprecatedProviderOptionsWarningMessage})
+			warnings = append(warnings, Warning{Type: "deprecated", Message: deprecatedProviderOptionsWarningMessage})
 			mergeKey("openai-compatible")
 		}
 		mergeKey("openaiCompatible")

@@ -1,10 +1,14 @@
 package openaicompatible
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,7 +17,10 @@ const (
 	defaultMaxErrorBodyBytes    int64 = 1 << 20
 	defaultMaxEmbeddingsPerCall       = 2048
 	defaultMaxImagesPerCall           = 10
+	defaultUserAgent                  = "ai-sdk-go-openai-compatible/" + Version
 )
+
+var toolCallIDCounter atomic.Uint64
 
 // Fetcher executes HTTP requests.
 type Fetcher interface {
@@ -41,73 +48,102 @@ type Logger interface {
 
 // ProviderSettings configures an OpenAI-compatible provider.
 type ProviderSettings struct {
-	BaseURL                        string
-	Name                           string
-	APIKey                         string
-	Headers                        http.Header
-	QueryParams                    map[string]string
-	Fetch                          Fetcher
-	GenerateID                     IDGenerator
-	Logger                         Logger
-	Retry                          *RetryOptions
-	MaxResponseBodyBytes           int64
-	MaxErrorResponseBytes          int64
-	MaxEmbeddingsPerCall           int
-	SupportsParallelEmbeddingCalls *bool
-	IncludeUsage                   bool
-	SupportsStructuredOutputs      bool
-	TransformRequestBody           func(map[string]any) map[string]any
-	MetadataExtractor              MetadataExtractor
-	SupportedURLs                  func() map[string][]*regexp.Regexp
-	ConvertUsage                   func(OpenAICompatibleTokenUsage) Usage
-	ErrorStructure                 ProviderErrorStructure
+	BaseURL                          string
+	Name                             string
+	APIKey                           string
+	APIKeyResolver                   APIKeyResolver
+	Headers                          http.Header
+	HeadersResolver                  HeadersResolver
+	QueryParams                      map[string]string
+	Fetch                            Fetcher
+	GenerateID                       IDGenerator
+	Logger                           Logger
+	Retry                            *RetryOptions
+	MaxResponseBodyBytes             int64
+	MaxErrorResponseBytes            int64
+	MaxEmbeddingsPerCall             int
+	SupportsParallelEmbeddingCalls   *bool
+	IncludeUsage                     bool
+	SupportsStructuredOutputs        bool
+	SupportsMultiPartToolContent     bool
+	MapReasoning                     MapReasoningFunc
+	TransformRequestBody             func(map[string]any) map[string]any
+	TransformRequestBodyWithWarnings func(body map[string]any, warnings *[]Warning) map[string]any
+	MetadataExtractor                MetadataExtractor
+	SupportedURLs                    func() map[string][]*regexp.Regexp
+	ConvertUsage                     func(OpenAICompatibleTokenUsage) Usage
+	ErrorStructure                   ProviderErrorStructure
 }
 
 type openAICompatibleProvider struct {
-	baseURL                        string
-	name                           string
-	headers                        http.Header
-	queryParams                    map[string]string
-	fetch                          Fetcher
-	generateID                     IDGenerator
-	logger                         Logger
-	retry                          RetryOptions
-	maxResponseBodyBytes           int64
-	maxErrorResponseBytes          int64
-	maxEmbeddingsPerCall           int
-	supportsParallelEmbeddingCalls bool
-	includeUsage                   bool
-	supportsStructuredOutputs      bool
-	transformRequestBody           func(map[string]any) map[string]any
-	metadataExtractor              MetadataExtractor
-	supportedURLs                  func() map[string][]*regexp.Regexp
-	convertUsage                   func(OpenAICompatibleTokenUsage) Usage
-	errorStructure                 ProviderErrorStructure
-	err                            error
+	baseURL                          string
+	name                             string
+	apiKey                           string
+	apiKeyResolver                   APIKeyResolver
+	staticHeaders                    http.Header
+	headers                          http.Header
+	headersResolver                  HeadersResolver
+	queryParams                      map[string]string
+	fetch                            Fetcher
+	generateID                       IDGenerator
+	logger                           Logger
+	retry                            RetryOptions
+	maxResponseBodyBytes             int64
+	maxErrorResponseBytes            int64
+	maxEmbeddingsPerCall             int
+	supportsParallelEmbeddingCalls   bool
+	includeUsage                     bool
+	supportsStructuredOutputs        bool
+	supportsMultiPartToolContent     bool
+	mapReasoning                     MapReasoningFunc
+	transformRequestBody             func(map[string]any) map[string]any
+	transformRequestBodyWithWarnings func(body map[string]any, warnings *[]Warning) map[string]any
+	metadataExtractor                MetadataExtractor
+	supportedURLs                    func() map[string][]*regexp.Regexp
+	convertUsage                     func(OpenAICompatibleTokenUsage) Usage
+	errorStructure                   ProviderErrorStructure
+	err                              error
 }
 
 // CreateOpenAICompatible creates an OpenAI-compatible provider.
 func CreateOpenAICompatible(settings ProviderSettings) Provider {
+	staticHeaders := http.Header{}
+	mergeHeaders(staticHeaders, settings.Headers)
+	headers := http.Header{}
+	if settings.APIKeyResolver == nil && settings.APIKey != "" {
+		headers.Set("Authorization", "Bearer "+settings.APIKey)
+	}
+	mergeHeaders(headers, staticHeaders)
+	if headers.Get("User-Agent") == "" {
+		headers.Set("User-Agent", defaultUserAgent)
+	}
 	p := &openAICompatibleProvider{
-		baseURL:                        strings.TrimRight(settings.BaseURL, "/"),
-		name:                           settings.Name,
-		headers:                        cloneHeader(settings.Headers),
-		queryParams:                    cloneStringMap(settings.QueryParams),
-		fetch:                          settings.Fetch,
-		generateID:                     settings.GenerateID,
-		logger:                         settings.Logger,
-		retry:                          defaultRetryOptions(settings.Retry),
-		maxResponseBodyBytes:           maxPositiveOrDefault(settings.MaxResponseBodyBytes, defaultMaxResponseBodyBytes),
-		maxErrorResponseBytes:          maxPositiveOrDefault(settings.MaxErrorResponseBytes, defaultMaxErrorBodyBytes),
-		maxEmbeddingsPerCall:           settings.MaxEmbeddingsPerCall,
-		supportsParallelEmbeddingCalls: true,
-		includeUsage:                   settings.IncludeUsage,
-		supportsStructuredOutputs:      settings.SupportsStructuredOutputs,
-		transformRequestBody:           settings.TransformRequestBody,
-		metadataExtractor:              settings.MetadataExtractor,
-		supportedURLs:                  settings.SupportedURLs,
-		convertUsage:                   settings.ConvertUsage,
-		errorStructure:                 settings.ErrorStructure,
+		baseURL:                          strings.TrimRight(settings.BaseURL, "/"),
+		name:                             settings.Name,
+		apiKey:                           settings.APIKey,
+		apiKeyResolver:                   settings.APIKeyResolver,
+		staticHeaders:                    staticHeaders,
+		headers:                          headers,
+		headersResolver:                  settings.HeadersResolver,
+		queryParams:                      cloneStringMap(settings.QueryParams),
+		fetch:                            settings.Fetch,
+		generateID:                       settings.GenerateID,
+		logger:                           settings.Logger,
+		retry:                            defaultRetryOptions(settings.Retry),
+		maxResponseBodyBytes:             maxPositiveOrDefault(settings.MaxResponseBodyBytes, defaultMaxResponseBodyBytes),
+		maxErrorResponseBytes:            maxPositiveOrDefault(settings.MaxErrorResponseBytes, defaultMaxErrorBodyBytes),
+		maxEmbeddingsPerCall:             settings.MaxEmbeddingsPerCall,
+		supportsParallelEmbeddingCalls:   true,
+		includeUsage:                     settings.IncludeUsage,
+		supportsStructuredOutputs:        settings.SupportsStructuredOutputs,
+		supportsMultiPartToolContent:     settings.SupportsMultiPartToolContent,
+		mapReasoning:                     settings.MapReasoning,
+		transformRequestBody:             settings.TransformRequestBody,
+		transformRequestBodyWithWarnings: settings.TransformRequestBodyWithWarnings,
+		metadataExtractor:                settings.MetadataExtractor,
+		supportedURLs:                    settings.SupportedURLs,
+		convertUsage:                     settings.ConvertUsage,
+		errorStructure:                   settings.ErrorStructure,
 	}
 	if p.logger == nil {
 		p.logger = noopLogger{}
@@ -121,18 +157,21 @@ func CreateOpenAICompatible(settings ProviderSettings) Provider {
 	if settings.SupportsParallelEmbeddingCalls != nil {
 		p.supportsParallelEmbeddingCalls = *settings.SupportsParallelEmbeddingCalls
 	}
-	if settings.APIKey != "" {
-		p.headers.Set("Authorization", "Bearer "+settings.APIKey)
-		for k, values := range settings.Headers {
-			p.headers.Del(k)
-			for _, v := range values {
-				p.headers.Add(k, v)
-			}
-		}
-	}
-	p.headers.Set("User-Agent", "ai-sdk-go/openai-compatible/"+Version)
 	p.err = providerSettingsError(settings.BaseURL, settings.Name)
 	return p
+}
+
+func (p *openAICompatibleProvider) nextToolCallID() string {
+	if p.generateID != nil {
+		if id := strings.TrimSpace(p.generateID()); id != "" {
+			return id
+		}
+	}
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "call_" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("call_%d", toolCallIDCounter.Add(1))
 }
 
 func providerSettingsError(baseURL, name string) error {

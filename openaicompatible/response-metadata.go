@@ -7,7 +7,7 @@ import (
 
 func responseMetadata(id, modelID string, created *int64, headers http.Header, body []byte) ResponseMetadata {
 	var ts *time.Time
-	if created != nil {
+	if created != nil && *created != 0 {
 		value := time.Unix(*created, 0)
 		ts = &value
 	}

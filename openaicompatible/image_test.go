@@ -45,8 +45,8 @@ func TestImageGenerationRequestResponseWarningsAndMetadata(t *testing.T) {
 	if body["model"] != "image-model" || body["prompt"] != "draw" || body["n"].(float64) != 2 || body["size"] != "1024x1024" || body["quality"] != "standard" || body["style"] != "vivid" {
 		t.Fatalf("body = %#v", body)
 	}
-	if body["response_format"] != "b64_json" {
-		t.Fatalf("response_format = %#v, want b64_json default", body["response_format"])
+	if _, ok := body["response_format"]; ok {
+		t.Fatalf("response_format = %#v, want omitted by default", body["response_format"])
 	}
 	if result.Request.FormFields != nil {
 		t.Fatalf("form fields = %#v", result.Request.FormFields)
@@ -123,6 +123,9 @@ func TestImageEditsMultipartFieldsFilesAndMetadata(t *testing.T) {
 	}
 	if _, ok := fields["nil"]; ok {
 		t.Fatalf("nil provider option present: %#v", fields)
+	}
+	if _, ok := fields["response_format"]; ok {
+		t.Fatalf("response_format = %#v, want omitted by default", fields["response_format"])
 	}
 	parts := readMultipartParts(t, req)
 	if len(parts["image"]) != 2 || parts["image"][0] != "one" || parts["image"][1] != "two" {

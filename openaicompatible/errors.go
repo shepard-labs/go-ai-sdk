@@ -108,6 +108,17 @@ func (e TooManyEmbeddingValuesForCallError) Error() string {
 	return fmt.Sprintf("openaicompatible: too many embedding values for provider %s model %s: max %d, got %d", e.Provider, e.ModelID, e.MaxEmbeddingsPerCall, len(e.Values))
 }
 
+// NoSuchProviderReferenceError is returned when a [FileReference] does not
+// contain an entry for the target provider.
+type NoSuchProviderReferenceError struct {
+	Provider  string
+	Reference map[string]string
+}
+
+func (e NoSuchProviderReferenceError) Error() string {
+	return fmt.Sprintf("openaicompatible: no provider file reference found for provider %q", e.Provider)
+}
+
 // ErrorParseInput is the argument passed to a custom [ProviderErrorStructure]
 // Parse function.
 type ErrorParseInput struct {

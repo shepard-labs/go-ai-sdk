@@ -119,3 +119,82 @@ func TestProviderDoesNotReadEnvironmentForAPIKey(t *testing.T) {
 		t.Fatal("test environment was not set")
 	}
 }
+
+func TestProviderWaveASettingsAndNextToolCallID(t *testing.T) {
+	t.Run("settings wired", func(t *testing.T) {
+		p := CreateOpenAICompatible(ProviderSettings{
+			BaseURL:                      "https://example.test",
+			Name:                         "acme",
+			SupportsMultiPartToolContent: true,
+			MapReasoning: func(r ReasoningEffort, warnings *[]Warning) string {
+				return string(r)
+			},
+			TransformRequestBodyWithWarnings: func(body map[string]any, warnings *[]Warning) map[string]any {
+				return body
+			},
+		}).(*openAICompatibleProvider)
+		if !p.supportsMultiPartToolContent || p.mapReasoning == nil || p.transformRequestBodyWithWarnings == nil {
+			t.Fatalf("wave A settings not wired: %+v", p)
+		}
+	})
+
+	t.Run("nextToolCallID uses GenerateID when provided", func(t *testing.T) {
+		p := CreateOpenAICompatible(ProviderSettings{
+			BaseURL:    "https://example.test",
+			Name:       "acme",
+			GenerateID: func() string { return "custom-id-1" },
+		}).(*openAICompatibleProvider)
+		if got := p.nextToolCallID(); got != "custom-id-1" {
+			t.Fatalf("nextToolCallID() = %q, want custom-id-1", got)
+		}
+	})
+
+	t.Run("nextToolCallID generates unique non-empty fallback when GenerateID is nil or empty", func(t *testing.T) {
+		f := &recordingFetcher{responses: []*http.Response{response(200, `{}`)}}
+		p := CreateOpenAICompatible(ProviderSettings{
+			BaseURL: "https://example.test",
+			Name:    "acme",
+			Fetch:   f,
+			Retry:   &RetryOptions{MaxRetries: 0},
+		}).(*openAICompatibleProvider)
+		id1 := p.nextToolCallID()
+		id2 := p.nextToolCallID()
+		if id1 == "" || id2 == "" || id1 == id2 {
+			t.Fatalf("nextToolCallID() = %q, %q; want distinct non-empty IDs", id1, id2)
+		}
+		// Ensure x-request-id is still omitted when GenerateID is nil.
+		if _, err := p.executeJSON(context.Background(), endpointChatCompletions, []byte(`{}`), nil); err != nil {
+			t.Fatalf("executeJSON error = %v", err)
+		}
+		if got := f.requests[0].Header.Get("x-request-id"); got != "" {
+			t.Fatalf("x-request-id = %q, want empty when GenerateID is nil", got)
+		}
+
+		pEmpty := CreateOpenAICompatible(ProviderSettings{
+			BaseURL:    "https://example.test",
+			Name:       "acme",
+			GenerateID: func() string { return "" },
+		}).(*openAICompatibleProvider)
+		if got := pEmpty.nextToolCallID(); got == "" {
+			t.Fatalf("nextToolCallID() returned empty string when GenerateID returned empty")
+		}
+
+		pWhitespace := CreateOpenAICompatible(ProviderSettings{
+			BaseURL:    "https://example.test",
+			Name:       "acme",
+			GenerateID: func() string { return "  \t\n  " },
+		}).(*openAICompatibleProvider)
+		if got := pWhitespace.nextToolCallID(); got == "" || got == "  \t\n  " {
+			t.Fatalf("nextToolCallID() = %q, want generated fallback ID for whitespace GenerateID", got)
+		}
+
+		pTrimmed := CreateOpenAICompatible(ProviderSettings{
+			BaseURL:    "https://example.test",
+			Name:       "acme",
+			GenerateID: func() string { return "  trimmed-id  " },
+		}).(*openAICompatibleProvider)
+		if got := pTrimmed.nextToolCallID(); got != "trimmed-id" {
+			t.Fatalf("nextToolCallID() = %q, want trimmed-id", got)
+		}
+	})
+}
