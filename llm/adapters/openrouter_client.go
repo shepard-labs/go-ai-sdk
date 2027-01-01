@@ -148,32 +148,68 @@ func (a *OpenRouterAdapter) Stream(ctx context.Context, opts GenerateOptions) (<
 	if err != nil {
 		return nil, err
 	}
-	sdkOpts, _, err := toOpenRouterOptions(opts)
+	sdkOpts, warnings, err := toOpenRouterOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	result, err := model.DoStream(ctx, openroutersdk.StreamOptions{GenerateOptions: sdkOpts})
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	result, err := model.DoStream(streamCtx, openroutersdk.StreamOptions{GenerateOptions: sdkOpts})
 	if err != nil {
+		cancelStream()
 		return nil, err
 	}
-	out := make(chan StreamPart)
+	out := make(chan StreamPart, 1)
 	go func() {
 		defer close(out)
+		defer cancelStream()
+		send := func(part StreamPart) bool {
+			select {
+			case out <- part:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		for _, w := range warnings {
+			if !send(StreamWarning{Warning: w}) {
+				return
+			}
+		}
 		parts := result.Parts
 		if parts == nil {
 			parts = result.Stream
 		}
+		endedToolCalls := map[string]bool{}
 		for {
 			select {
 			case <-ctx.Done():
-				out <- StreamError{Err: ctx.Err()}
+				select {
+				case out <- StreamError{Err: ctx.Err()}:
+				default:
+				}
 				return
 			case part, ok := <-parts:
 				if !ok {
 					return
 				}
+				switch p := part.(type) {
+				case openroutersdk.StreamToolInputEnd:
+					endedToolCalls[p.ID] = true
+				case openroutersdk.StreamToolCall:
+					if endedToolCalls[p.ToolCallID] {
+						continue
+					}
+					endedToolCalls[p.ToolCallID] = true
+				}
 				for _, mapped := range mapOpenRouterStreamPart(part) {
-					out <- fillStreamMetadataModelID(mapped, effectiveModelID)
+					mapped = fillStreamMetadataModelID(mapped, effectiveModelID)
+					if !send(mapped) {
+						return
+					}
+					switch mapped.(type) {
+					case StreamError, StreamFinish:
+						return
+					}
 				}
 			}
 		}
@@ -186,6 +222,8 @@ func (a *OpenRouterAdapter) Stream(ctx context.Context, opts GenerateOptions) (<
 // (StreamFile, StreamSource). spec §1.1
 func mapOpenRouterStreamPart(part openroutersdk.StreamPart) []StreamPart {
 	switch p := part.(type) {
+	case openroutersdk.StreamStart:
+		return openRouterStartWarnings(p.Warnings)
 	case openroutersdk.StreamResponseMetadata:
 		return []StreamPart{StreamMetadata{Response: ResponseMetadata{ID: p.ID, ModelID: p.ModelID}}}
 	case openroutersdk.StreamTextStart:
@@ -229,6 +267,19 @@ func mapOpenRouterStreamPart(part openroutersdk.StreamPart) []StreamPart {
 	}
 }
 
+// openRouterStartWarnings converts provider StreamStart warnings to neutral
+// StreamWarning parts.
+func openRouterStartWarnings(warnings []openroutersdk.Warning) []StreamPart {
+	if len(warnings) == 0 {
+		return nil
+	}
+	out := make([]StreamPart, 0, len(warnings))
+	for _, w := range warnings {
+		out = append(out, StreamWarning{Warning: Warning{Code: w.Type, Message: w.Message, Provider: "openrouter"}})
+	}
+	return out
+}
+
 // openRouterProviderMetadata wraps openrouter provider metadata under the
 // "openrouter" key, or returns nil when empty.
 func openRouterProviderMetadata(pm openroutersdk.ProviderMetadata) ProviderMetadata {
@@ -239,6 +290,10 @@ func openRouterProviderMetadata(pm openroutersdk.ProviderMetadata) ProviderMetad
 }
 
 func toOpenRouterOptions(opts GenerateOptions) (openroutersdk.GenerateOptions, []Warning, error) {
+	var warnings []Warning
+	if err := validateOpenRouterReasoning(opts.UnsupportedFeaturePolicy, opts.Reasoning, &warnings); err != nil {
+		return openroutersdk.GenerateOptions{}, nil, err
+	}
 	messages := make([]openroutersdk.Message, 0, len(opts.Messages)+1)
 	if opts.System != "" {
 		messages = append(messages, openroutersdk.SystemMessage{Content: opts.System})
@@ -277,11 +332,53 @@ func toOpenRouterOptions(opts GenerateOptions) (openroutersdk.GenerateOptions, [
 	}
 	if opts.ProviderOptions != nil {
 		if po, ok := opts.ProviderOptions["openrouter"]; ok {
-			sdkOpts.ProviderOptions = openroutersdk.ProviderOptions{"openrouter": po}
+			sdkOpts.ProviderOptions = openroutersdk.ProviderOptions{"openrouter": cloneProviderOptionMap(po)}
+		}
+	}
+	if opts.Reasoning != nil {
+		if err := applyOpenRouterReasoningOptions(&sdkOpts, opts.Reasoning, opts.UnsupportedFeaturePolicy, &warnings); err != nil {
+			return openroutersdk.GenerateOptions{}, nil, err
 		}
 	}
 	sdkOpts.Headers = toHTTPHeader(opts.Headers)
-	return sdkOpts, nil, nil
+	return sdkOpts, warnings, nil
+}
+
+func validateOpenRouterReasoning(policy llm.UnsupportedFeaturePolicy, reasoning *llm.ReasoningOptions, warnings *[]llm.Warning) error {
+	if reasoning == nil {
+		return nil
+	}
+	switch openroutersdk.ReasoningEffort(reasoning.Effort) {
+	case openroutersdk.ReasoningEffortMax, openroutersdk.ReasoningEffortProviderDefault:
+		proxy := *reasoning
+		proxy.Effort = llm.ReasoningHigh
+		return validateReasoning(policy, "openrouter", &proxy, warnings)
+	default:
+		return validateReasoning(policy, "openrouter", reasoning, warnings)
+	}
+}
+
+func applyOpenRouterReasoningOptions(sdkOpts *openroutersdk.GenerateOptions, reasoning *llm.ReasoningOptions, policy llm.UnsupportedFeaturePolicy, warnings *[]llm.Warning) error {
+	if reasoning == nil || (reasoning.Effort == "" && reasoning.BudgetTokens == nil) {
+		return nil
+	}
+	if reasoning.BudgetTokens != nil && *reasoning.BudgetTokens > 0 && reasoning.Effort != llm.ReasoningNone {
+		if err := reasoningFeature(policy, "openrouter", "reasoning_budget_unsupported", "reasoning_budget", "budgetTokens are not supported by OpenRouter reasoning effort", warnings); err != nil {
+			return err
+		}
+	}
+	switch effort := openroutersdk.ReasoningEffort(reasoning.Effort); effort {
+	case openroutersdk.ReasoningEffortNone,
+		openroutersdk.ReasoningEffortMinimal,
+		openroutersdk.ReasoningEffortLow,
+		openroutersdk.ReasoningEffortMedium,
+		openroutersdk.ReasoningEffortHigh,
+		openroutersdk.ReasoningEffortXHigh,
+		openroutersdk.ReasoningEffortMax,
+		openroutersdk.ReasoningEffortProviderDefault:
+		sdkOpts.Reasoning = effort
+	}
+	return nil
 }
 
 // openRouterResponseFormat maps a neutral ResponseFormat to the OpenRouter
@@ -355,7 +452,7 @@ func toOpenRouterTools(tools []Tool) ([]openroutersdk.Tool, error) {
 		if err != nil {
 			return nil, err
 		}
-		sdkTools[i] = openroutersdk.Tool{Type: "function", Name: tool.Name, Description: tool.Description, InputSchema: schema}
+		sdkTools[i] = openroutersdk.Tool{Type: "function", Name: tool.Name, Description: tool.Description, InputSchema: schema, Strict: tool.Strict}
 	}
 	return sdkTools, nil
 }
@@ -418,6 +515,8 @@ func fromOpenRouterFinishReason(reason openroutersdk.FinishReason) FinishReason 
 		return FinishReason{Unified: FinishReasonContentFilter, Raw: raw}
 	case openroutersdk.FinishReasonOther:
 		return FinishReason{Unified: FinishReasonOther, Raw: raw}
+	case openroutersdk.FinishReasonError:
+		return FinishReason{Unified: FinishReasonError, Raw: raw}
 	default:
 		return FinishReason{Unified: FinishReasonError, Raw: raw}
 	}
