@@ -2,10 +2,12 @@ package google
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -667,4 +669,376 @@ func TestFiles_Upload_ProviderMetadataFields(t *testing.T) {
 	if meta["expirationTime"] != "2026-06-01T00:00:00Z" {
 		t.Errorf("missing expirationTime in metadata: %v", meta)
 	}
+}
+
+// TestEncodePathSegment verifies segment encoding matches upstream
+// encodeURIComponent-based encodePathSegment, including double-encoded dot
+// segments so percent-decoding cannot turn them back into "." or "..".
+func TestEncodePathSegment(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"job-123", "job-123"},
+		{"files", "files"},
+		{"abc/../../internal", "abc%2F..%2F..%2Finternal"},
+		{".", "%252E"},
+		{"..", "%252E%252E"},
+		{"%2e%2e", "%252e%252e"},
+		{"%2E", "%252E"},
+		{".%2E", ".%252E"},
+		{"%2F", "%252F"},
+		{"a?admin=true#fragment", "a%3Fadmin%3Dtrue%23fragment"},
+		{`a\..\internal`, `a%5C..%5Cinternal`},
+		{"café", "caf%C3%A9"},
+		{"a b", "a%20b"},
+		{"", ""},
+		{"a+b=c", "a%2Bb%3Dc"},
+		{"a:b@c$d,e", "a%3Ab%40c%24d%2Ce"},
+		{"a!b*c'd(e)f~g", "a!b*c'd(e)f~g"},
+		{"https://evil.com", "https%3A%2F%2Fevil.com"},
+		{"#frag?query", "%23frag%3Fquery"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			got := encodePathSegment(tc.in)
+			if got != tc.want {
+				t.Errorf("encodePathSegment(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			// Encoding must never introduce raw path separators, query, or fragment delimiters.
+			if strings.ContainsAny(got, "/?#") {
+				t.Errorf("encodePathSegment(%q) = %q contains unescaped URL delimiter", tc.in, got)
+			}
+			// Result must never be a literal or once-decodable dot segment.
+			if got == "." || got == ".." || got == "%2E" || got == "%2e" ||
+				strings.EqualFold(got, "%2e%2e") {
+				t.Errorf("encodePathSegment(%q) = %q is a normalizable dot segment", tc.in, got)
+			}
+		})
+	}
+}
+
+// TestFiles_FilePollPathValidation tests the files/<id> format validation and
+// per-segment encoding used for credentialed poll GET paths.
+func TestFiles_FilePollPathValidation(t *testing.T) {
+	t.Parallel()
+	valid := []struct {
+		name string
+		want string
+	}{
+		{"files/abc123", "files/abc123"},
+		{"files/file_123-xyz", "files/file_123-xyz"},
+		{"files/a.b", "files/a.b"},
+		{"files/a b", "files/a%20b"},
+		{"files/a+b", "files/a%2Bb"},
+		{"files/café", "files/caf%C3%A9"},
+		{"files/%2e%2e", "files/%252e%252e"},
+		{"files/a%2Fb", "files/a%252Fb"},
+	}
+	for _, tc := range valid {
+		got, err := filePollPath(tc.name)
+		if err != nil {
+			t.Errorf("filePollPath(%q) unexpected error: %v", tc.name, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("filePollPath(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		".",
+		"..",
+		"../secret",
+		"../../secret",
+		"./files/abc",
+		"files",
+		"files/",
+		"files/.",
+		"files/..",
+		"files/a/b",
+		"files/a/b/c",
+		"files//abc",
+		"files/abc/",
+		"/files/abc",
+		"//evil.com/files/abc",
+		"https://evil.com",
+		"https://evil.com/files/abc",
+		"http://169.254.169.254/latest/meta-data",
+		"files/https://evil.com",
+		"files/abc?alt=json",
+		"files/abc?key=attacker",
+		"files/abc?",
+		"files/abc#fragment",
+		"files/abc#",
+		"files?x=1",
+		"other/abc",
+		"models/gemini-2.5-pro",
+		"tunedModels/my-model",
+		"upload/v1beta/files",
+		`files\..\secret`,
+	}
+	for _, name := range invalid {
+		got, err := filePollPath(name)
+		if err == nil {
+			t.Errorf("filePollPath(%q) = %q, want error for invalid name", name, got)
+		}
+	}
+}
+
+// TestFiles_Upload_PollURLSafeEncoding verifies end-to-end that valid special
+// characters in files/<id> are percent-encoded on the wire and that polling
+// issues credentialed GETs to the expected encoded path only.
+func TestFiles_Upload_PollURLSafeEncoding(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		wantPath string
+	}{
+		{"files/file-normal_123", "/files/file-normal_123"},
+		{"files/abc def", "/files/abc%20def"},
+		{"files/abc+def", "/files/abc%2Bdef"},
+		{"files/café-ü", "/files/caf%C3%A9-%C3%BC"},
+		{"files/%2e%2e", "/files/%252e%252e"},
+		{"files/a%2Fb", "/files/a%252Fb"},
+		{"files/..%2f..%2fsecret", "/files/..%252f..%252fsecret"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var pollURIs []string
+			var pollAuth []string
+			mf := newMockFetcher(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/upload/v1beta/files":
+					w.Header().Set("X-Goog-Upload-Url", "http://"+r.Host+"/upload/resumable/special")
+					w.WriteHeader(http.StatusOK)
+				case r.Method == http.MethodPost:
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"file": map[string]any{"name": tc.name, "state": "PROCESSING", "uri": tc.name},
+					})
+				case r.Method == http.MethodGet:
+					pollURIs = append(pollURIs, r.RequestURI)
+					pollAuth = append(pollAuth, r.Header.Get("x-goog-api-key"))
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"file": map[string]any{"name": tc.name, "state": "ACTIVE", "uri": tc.name},
+					})
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			})
+			defer mf.Close()
+
+			p := CreateGoogle(ProviderSettings{
+				BaseURL: mf.URL(),
+				APIKey:  "secret-key",
+				Retry:   &RetryOptions{MaxRetries: 0},
+			}).(*googleProvider)
+			f := &googleFiles{provider: p}
+
+			res, err := f.Upload(context.Background(), []byte("data"), FilesUploadOptions{
+				ProviderOptions: ProviderOptions{
+					"google": {"pollIntervalMs": float64(1)},
+				},
+			})
+			if err != nil {
+				t.Fatalf("Upload failed for name %q: %v", tc.name, err)
+			}
+			if len(pollURIs) == 0 {
+				t.Fatal("expected at least one poll GET request")
+			}
+			for i, uri := range pollURIs {
+				if uri != tc.wantPath {
+					t.Errorf("poll[%d] RequestURI = %q, want %q", i, uri, tc.wantPath)
+				}
+				if pollAuth[i] != "secret-key" {
+					t.Errorf("poll[%d] x-goog-api-key = %q, want secret-key", i, pollAuth[i])
+				}
+			}
+			meta := res.ProviderMetadata["google"].(map[string]any)
+			if meta["name"] != tc.name {
+				t.Errorf("result name = %v, want %v", meta["name"], tc.name)
+			}
+		})
+	}
+}
+
+// TestFiles_Upload_RejectsMaliciousFileName verifies that provider-returned
+// file names that are not valid files/<id> resources cause Upload to fail
+// without issuing any credentialed GET request.
+func TestFiles_Upload_RejectsMaliciousFileName(t *testing.T) {
+	t.Parallel()
+	names := []string{
+		"../secret",
+		"../../internal/admin",
+		"files/..",
+		"files/.",
+		"files/a/b",
+		"files/abc/../../secret",
+		"files/",
+		"files//abc",
+		"/files/abc",
+		".",
+		"..",
+		"",
+		"https://evil.example.com/steal",
+		"//evil.example.com/steal",
+		"files/abc?alt=json",
+		"files/abc#fragment",
+		"other/abc",
+		"models/gemini-2.5-pro",
+	}
+
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var credentialedGets []string
+			mf := newMockFetcher(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					mu.Lock()
+					credentialedGets = append(credentialedGets, r.Header.Get("x-goog-api-key")+" "+r.RequestURI)
+					mu.Unlock()
+					w.WriteHeader(http.StatusOK)
+					w.Write([]byte(`{"file":{"name":"files/ok","state":"ACTIVE"}}`))
+					return
+				}
+				if r.Method == http.MethodPost && r.URL.Path == "/upload/v1beta/files" {
+					w.Header().Set("X-Goog-Upload-Url", "http://"+r.Host+"/upload/resumable/malicious")
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				// Upload-bytes response reports PROCESSING with the malicious name.
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"file": map[string]any{"name": name, "state": "PROCESSING"},
+				})
+			})
+			defer mf.Close()
+
+			p := CreateGoogle(ProviderSettings{
+				BaseURL: mf.URL(),
+				APIKey:  "secret-key",
+				Retry:   &RetryOptions{MaxRetries: 0},
+			}).(*googleProvider)
+			f := &googleFiles{provider: p}
+
+			_, err := f.Upload(context.Background(), []byte("data"), FilesUploadOptions{
+				ProviderOptions: ProviderOptions{
+					"google": {"pollIntervalMs": float64(1), "pollTimeoutMs": float64(2000)},
+				},
+			})
+			if err == nil {
+				t.Fatalf("expected error for malicious file name %q, got nil", name)
+			}
+			var apiErr *APICallError
+			if !errors.As(err, &apiErr) {
+				t.Errorf("expected *APICallError for name %q, got %T: %v", name, err, err)
+			} else if apiErr.Retryable {
+				t.Errorf("expected Retryable=false for invalid name %q", name)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(credentialedGets) != 0 {
+				t.Errorf("expected 0 credentialed GETs for name %q, got %v", name, credentialedGets)
+			}
+		})
+	}
+}
+
+func TestFiles_Upload_Hardening(t *testing.T) {
+	t.Parallel()
+
+	t.Run("strips trailing v1beta for upload init and allows same-origin step 2", func(t *testing.T) {
+		t.Parallel()
+		var initPath string
+		var step2APIKey string
+		var step2Custom string
+		mf := newMockFetcher(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/proxy/upload/v1beta/files":
+				initPath = r.URL.Path
+				w.Header().Set("X-Goog-Upload-Url", "http://"+r.Host+"/proxy/upload/resumable/ok")
+				w.WriteHeader(http.StatusOK)
+			case "/proxy/upload/resumable/ok":
+				step2APIKey = r.Header.Get("x-goog-api-key")
+				step2Custom = r.Header.Get("X-Caller-Secret")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"file":{"name":"files/ok","state":"ACTIVE","mimeType":"text/plain","uri":"files/ok"}}`))
+			default:
+				t.Errorf("unexpected path %s", r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		defer mf.Close()
+
+		p := &googleProvider{
+			baseURL: mf.URL() + "/proxy/v1beta",
+			name:    "google",
+			headers: http.Header{"X-Goog-Api-Key": {"secret-key"}},
+			fetch:   mf,
+			apiKey:  "secret-key",
+			logger:  noopLogger{},
+		}
+		f := &googleFiles{provider: p}
+		if _, err := f.Upload(t.Context(), []byte("hello"), FilesUploadOptions{
+			MediaType: "text/plain",
+			Headers:   http.Header{"X-Caller-Secret": {"caller-tok"}},
+		}); err != nil {
+			t.Fatalf("Upload failed: %v", err)
+		}
+		if initPath != "/proxy/upload/v1beta/files" {
+			t.Errorf("initPath = %q, want /proxy/upload/v1beta/files", initPath)
+		}
+		if step2APIKey != "secret-key" || step2Custom != "caller-tok" {
+			t.Errorf("same-origin step 2 headers = (x-goog-api-key=%q, X-Caller-Secret=%q), want (secret-key, caller-tok)", step2APIKey, step2Custom)
+		}
+	})
+
+	t.Run("rejects cross-origin upload URL", func(t *testing.T) {
+		t.Parallel()
+		mf := newMockFetcher(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Goog-Upload-Url", "https://evil.example/steal")
+			w.WriteHeader(http.StatusOK)
+		})
+		defer mf.Close()
+
+		p := &googleProvider{
+			baseURL: mf.URL(),
+			name:    "google",
+			headers: http.Header{},
+			fetch:   mf,
+			apiKey:  "secret-key",
+			logger:  noopLogger{},
+		}
+		_, err := (&googleFiles{provider: p}).Upload(t.Context(), []byte("hello"), FilesUploadOptions{})
+		if err == nil || !strings.Contains(err.Error(), "origin") {
+			t.Fatalf("expected cross-origin upload error, got %v", err)
+		}
+	})
+
+	t.Run("rejects non-positive int pollIntervalMs before uploading", func(t *testing.T) {
+		t.Parallel()
+		called := false
+		mf := newMockFetcher(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		})
+		defer mf.Close()
+
+		p := &googleProvider{baseURL: mf.URL(), name: "google", headers: http.Header{}, fetch: mf, apiKey: "k", logger: noopLogger{}}
+		_, err := (&googleFiles{provider: p}).Upload(t.Context(), []byte("hello"), FilesUploadOptions{
+			ProviderOptions: ProviderOptions{"google": {"pollIntervalMs": 0}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "pollIntervalMs") {
+			t.Fatalf("expected pollIntervalMs error, got %v", err)
+		}
+		if called {
+			t.Error("expected upload request not to be sent for invalid pollIntervalMs")
+		}
+	})
 }

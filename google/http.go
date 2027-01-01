@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -48,15 +49,89 @@ func (p *googleProvider) requestURL(path string) (string, error) {
 	return u.String(), nil
 }
 
-func (p *googleProvider) headersForCall(perCall http.Header) http.Header {
+// baseURLWithoutV1Beta trims a single trailing /v1beta segment from rawBaseURL
+// while preserving any earlier proxy path prefix.
+func baseURLWithoutV1Beta(rawBaseURL string) (string, error) {
+	u, err := url.Parse(rawBaseURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", InvalidPromptError{Message: "google: invalid baseURL " + rawBaseURL}
+	}
+	trimmed := strings.TrimRight(u.Path, "/")
+	trimmed, _ = strings.CutSuffix(trimmed, "/v1beta")
+	u.Path = trimmed
+	u.RawPath = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String(), nil
+}
+
+// rootRequestURL resolves a root-level API path (such as /upload/v1beta/files
+// or /download/v1beta/...) against baseURL with any trailing /v1beta removed,
+// merging provider queryParams without dropping query parameters on path.
+func (p *googleProvider) rootRequestURL(path string) (string, error) {
+	root, err := baseURLWithoutV1Beta(p.baseURL)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(root + path)
+	if err != nil {
+		return "", err
+	}
+	if len(p.queryParams) > 0 {
+		q := u.Query()
+		for k, v := range p.queryParams {
+			q.Set(k, v)
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
+}
+
+// resolveSameOriginUploadURL validates a server-supplied resumable upload URL.
+// Root-relative paths (starting with a single "/") are resolved against
+// baseURL. Absolute URLs must use http(s) and match baseURL's origin.
+func resolveSameOriginUploadURL(rawUploadURL, baseURL string) (string, error) {
+	if rawUploadURL == "" || strings.ContainsAny(rawUploadURL, "\r\n") {
+		return "", InvalidResponseDataError{Message: "invalid X-Goog-Upload-Url header"}
+	}
+	u, err := url.Parse(rawUploadURL)
+	if err != nil {
+		return "", InvalidResponseDataError{Message: "invalid X-Goog-Upload-Url header: " + err.Error()}
+	}
+	if u.Scheme == "" && u.Host == "" && strings.HasPrefix(u.Path, "/") {
+		base, err := url.Parse(baseURL)
+		if err != nil || (strings.ToLower(base.Scheme) != "http" && strings.ToLower(base.Scheme) != "https") || base.Hostname() == "" {
+			return "", InvalidResponseDataError{Message: "invalid baseURL for resumable upload URL"}
+		}
+		return base.ResolveReference(u).String(), nil
+	}
+	if !isSameOrigin(u.String(), baseURL) {
+		return "", InvalidResponseDataError{Message: "resumable upload URL must match provider origin"}
+	}
+	return u.String(), nil
+}
+
+func (p *googleProvider) resolveHeadersForCall(ctx context.Context, perCall http.Header) (http.Header, error) {
 	headers := cloneHeader(p.headers)
+	if p.apiKeyResolver != nil && !p.disableHeaderAuth {
+		apiKey, err := p.resolveAPIKey(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for k := range headers {
+			if strings.EqualFold(k, "x-goog-api-key") {
+				delete(headers, k)
+			}
+		}
+		headers.Set("x-goog-api-key", apiKey)
+	}
 	for k, values := range perCall {
 		headers.Del(k)
 		for _, v := range values {
 			headers.Add(k, v)
 		}
 	}
-	return headers
+	return headers, nil
 }
 
 func (p *googleProvider) executeJSON(ctx context.Context, path string, body []byte, perCall http.Header) (*apiResponse, error) {
@@ -90,7 +165,11 @@ func (p *googleProvider) executeStream(ctx context.Context, path string, body []
 		if err != nil {
 			return nil, err
 		}
-		for k, values := range p.headersForCall(perCall) {
+		headers, err := p.resolveHeadersForCall(req.Context(), perCall)
+		if err != nil {
+			return nil, err
+		}
+		for k, values := range headers {
 			for _, v := range values {
 				req.Header.Add(k, v)
 			}
@@ -145,6 +224,22 @@ func (p *googleProvider) executeBuffered(ctx context.Context, method, path strin
 	if err != nil {
 		return nil, err
 	}
+	return p.executeBufferedURL(ctx, method, requestURL, "application/json", body, perCall)
+}
+
+func (p *googleProvider) executeBufferedURL(ctx context.Context, method, requestURL, contentType string, body []byte, perCall http.Header) (*apiResponse, error) {
+	resp, err := p.openWithRetry(ctx, method, requestURL, body, contentType, perCall)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = resp.Body.Close()
+		return nil, err
+	}
+	return p.readResponse(resp)
+}
+
+func (p *googleProvider) openWithRetry(ctx context.Context, method, requestURL string, body []byte, contentType string, perCall http.Header) (*http.Response, error) {
 	var lastErr error
 	for attempt := 0; attempt <= p.retry.MaxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -158,13 +253,17 @@ func (p *googleProvider) executeBuffered(ctx context.Context, method, path strin
 		if err != nil {
 			return nil, err
 		}
-		for k, values := range p.headersForCall(perCall) {
+		headers, err := p.resolveHeadersForCall(req.Context(), perCall)
+		if err != nil {
+			return nil, err
+		}
+		for k, values := range headers {
 			for _, v := range values {
 				req.Header.Add(k, v)
 			}
 		}
-		if len(body) > 0 {
-			req.Header.Set("Content-Type", "application/json")
+		if len(body) > 0 && contentType != "" {
+			req.Header.Set("Content-Type", contentType)
 		}
 		if p.generateID != nil {
 			req.Header.Set("x-request-id", p.generateID())
@@ -210,10 +309,7 @@ func (p *googleProvider) executeBuffered(ctx context.Context, method, path strin
 			}
 			continue
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return p.readResponse(resp)
+		return resp, nil
 	}
 	return nil, lastErr
 }

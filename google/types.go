@@ -117,6 +117,17 @@ type Provider interface {
 	// Speech returns a SpeechModel for the given model ID.
 	Speech(modelID string) SpeechModel
 
+	// DecisionModel returns a native Google Decisions API model.
+	DecisionModel(modelID string) DecisionModel
+	// EvaluationModel is a deprecated alias for DecisionModel.
+	EvaluationModel(modelID string) DecisionModel
+
+	// ExtractionModel returns a typed-field extraction model backed by Gemini.
+	ExtractionModel(modelID string) ExtractionModel
+
+	// Batch returns the Google Batch API client.
+	Batch() Batch
+
 	// Files returns the Files API client.
 	Files() Files
 
@@ -391,11 +402,12 @@ type ToolResultContent struct {
 }
 
 func (ToolResultContent) IsToolContent() {}
+func (ToolResultContent) IsContent()     {}
 
 // ToolResultOutput describes the output value of a tool call.
 type ToolResultOutput struct {
-	Type   string // "text" | "json" | "content" | "execution-denied"
-	Value  any    // string for "text", any for "json", []ContentPart for "content"
+	Type   string // "text" | "json" | "content" | "error-text" | "error-json" | "execution-denied"
+	Value  any    // string for "text"/"error-text", any for "json"/"error-json", []ContentPart for "content"
 	Reason string
 }
 
@@ -427,11 +439,13 @@ type Source struct {
 	Filename  string
 }
 
-// ContentPart is a multimodal part used in embedding content overrides.
+// ContentPart is a multimodal part used in embedding content overrides and
+// multimodal tool-result content (ToolResultOutput.Value for type "content").
 type ContentPart struct {
-	Text       string
-	InlineData *InlineDataPart
-	FileData   *FileDataPart
+	Text            string
+	InlineData      *InlineDataPart
+	FileData        *FileDataPart
+	ProviderOptions ProviderOptions
 }
 
 // InlineDataPart is a base64 inline data part.
@@ -472,6 +486,7 @@ type ModelCapabilities struct {
 	SupportsStructuredOutput      bool
 	MaxOutputTokens               int
 	SupportsTools                 bool
+	SupportsMixedTools            bool // function tools and provider tools in one request
 	SupportsFunctionCallStreaming bool
 }
 
@@ -565,6 +580,7 @@ type StreamResult struct {
 // EmbedOptions carries parameters for an embedding call.
 type EmbedOptions struct {
 	Values          []string
+	Dimensions      *int // output embedding dimensionality (fallback for outputDimensionality)
 	Headers         http.Header
 	ProviderOptions ProviderOptions
 }
@@ -631,8 +647,21 @@ type VideoGenerateOptions struct {
 	Duration        int
 	Seed            *int
 	Image           *ImageFile
+	FrameImages     []FrameImage
+	InputReferences []ImageFile
 	Headers         http.Header
 	ProviderOptions ProviderOptions
+}
+
+// FrameImage is a frame-role-tagged image input for first-last-frame video generation.
+type FrameImage struct {
+	Image ImageFile
+	// FrameType identifies which frame this image represents: "first_frame" or
+	// "last_frame" (matches upstream frameType).
+	FrameType string
+	// Role is an alias for FrameType ("first_frame" or "last_frame"); used when
+	// FrameType is empty.
+	Role string
 }
 
 // VideoGenerateResult is the result of a [VideoModel.DoGenerate] call.
@@ -662,6 +691,7 @@ type SpeechGenerateOptions struct {
 type SpeechGenerateResult struct {
 	Audio            []byte
 	Warnings         []Warning
+	Usage            Usage
 	ProviderMetadata ProviderMetadata
 	Request          RequestMetadata
 	Response         ResponseMetadata
@@ -768,19 +798,33 @@ type StreamResponseMetadata struct {
 }
 
 // StreamTextStart marks the beginning of a text content block.
-type StreamTextStart struct{ ID string }
+type StreamTextStart struct {
+	ID               string
+	ProviderMetadata ProviderMetadata
+}
 
 // StreamTextDelta carries an incremental text fragment.
-type StreamTextDelta struct{ ID, Text string }
+type StreamTextDelta struct {
+	ID               string
+	Text             string
+	ProviderMetadata ProviderMetadata
+}
 
 // StreamTextEnd marks the end of a text content block.
 type StreamTextEnd struct{ ID string }
 
 // StreamReasoningStart marks the beginning of a reasoning/thinking block.
-type StreamReasoningStart struct{ ID string }
+type StreamReasoningStart struct {
+	ID               string
+	ProviderMetadata ProviderMetadata
+}
 
 // StreamReasoningDelta carries an incremental reasoning fragment.
-type StreamReasoningDelta struct{ ID, Text string }
+type StreamReasoningDelta struct {
+	ID               string
+	Text             string
+	ProviderMetadata ProviderMetadata
+}
 
 // StreamReasoningEnd marks the end of a reasoning block.
 type StreamReasoningEnd struct{ ID string }

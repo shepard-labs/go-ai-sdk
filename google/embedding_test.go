@@ -492,6 +492,124 @@ func TestEmbeddingBatchWithOutputDimensionality(t *testing.T) {
 	}
 }
 
+// TestEmbeddingDimensionsFallback verifies that EmbedOptions.Dimensions maps to
+// outputDimensionality on both :embedContent and :batchEmbedContents, and that
+// providerOptions.google.outputDimensionality takes precedence when set.
+func TestEmbeddingDimensionsFallback(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	cases := []struct {
+		name         string
+		dimensions   *int
+		providerOpts ProviderOptions
+		wantSet      bool
+		want         float64
+	}{
+		{
+			name:         "neither set",
+			dimensions:   nil,
+			providerOpts: nil,
+			wantSet:      false,
+		},
+		{
+			name:         "dimensions only",
+			dimensions:   intPtr(256),
+			providerOpts: nil,
+			wantSet:      true,
+			want:         256,
+		},
+		{
+			name:         "provider option only",
+			dimensions:   nil,
+			providerOpts: ProviderOptions{"google": map[string]any{"outputDimensionality": 512}},
+			wantSet:      true,
+			want:         512,
+		},
+		{
+			name:         "provider option overrides dimensions",
+			dimensions:   intPtr(256),
+			providerOpts: ProviderOptions{"google": map[string]any{"outputDimensionality": 512}},
+			wantSet:      true,
+			want:         512,
+		},
+		{
+			name:         "explicit nil provider option falls back to dimensions",
+			dimensions:   intPtr(256),
+			providerOpts: ProviderOptions{"google": map[string]any{"outputDimensionality": nil}},
+			wantSet:      true,
+			want:         256,
+		},
+		{
+			name:         "zero dimensions preserved",
+			dimensions:   intPtr(0),
+			providerOpts: nil,
+			wantSet:      true,
+			want:         0,
+		},
+	}
+
+	for _, count := range []int{1, 2} {
+		mode := "single"
+		values := []string{"alpha"}
+		respBody := `{"embedding":{"values":[1]}}`
+		if count == 2 {
+			mode = "batch"
+			values = []string{"alpha", "beta"}
+			respBody = `{"embeddings":[{"values":[1]},{"values":[2]}]}`
+		}
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				f := &recordingFetcher{responses: []*http.Response{testResponse(200, respBody)}}
+				p := CreateGoogle(ProviderSettings{
+					BaseURL: "https://example.test/v1beta",
+					APIKey:  "k",
+					Fetch:   f,
+					Retry:   &RetryOptions{MaxRetries: 0},
+				})
+				em := p.EmbeddingModel("gemini-embedding-001")
+				_, err := em.DoEmbed(context.Background(), EmbedOptions{
+					Values:          values,
+					Dimensions:      tc.dimensions,
+					ProviderOptions: tc.providerOpts,
+				})
+				if err != nil {
+					t.Fatalf("DoEmbed error = %v", err)
+				}
+				var body map[string]any
+				if err := json.Unmarshal(readRequestBody(f.requests[0]), &body); err != nil {
+					t.Fatal(err)
+				}
+				check := func(label string, obj map[string]any) {
+					t.Helper()
+					got, ok := obj["outputDimensionality"]
+					if !tc.wantSet {
+						if ok {
+							t.Errorf("%s.outputDimensionality = %v, want omitted", label, got)
+						}
+						return
+					}
+					if !ok {
+						t.Fatalf("%s.outputDimensionality omitted, want %v", label, tc.want)
+					}
+					if got.(float64) != tc.want {
+						t.Errorf("%s.outputDimensionality = %v, want %v", label, got, tc.want)
+					}
+				}
+				if count == 1 {
+					check("body", body)
+					return
+				}
+				requests, ok := body["requests"].([]any)
+				if !ok || len(requests) != count {
+					t.Fatalf("body.requests = %v, want len %d", body["requests"], count)
+				}
+				for i, r := range requests {
+					check("requests["+string(rune('0'+i))+"]", r.(map[string]any))
+				}
+			})
+		}
+	}
+}
+
 // TestEmbeddingMissingAPIKey verifies DoEmbed fails fast when the provider
 // has no API key.
 func TestEmbeddingMissingAPIKey(t *testing.T) {

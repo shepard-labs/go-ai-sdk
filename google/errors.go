@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -19,11 +20,15 @@ var ErrMissingBaseURL = errors.New("google: BaseURL is required")
 var ErrMissingAPIKey = errors.New("google: APIKey is required (or set GOOGLE_GENERATIVE_AI_API_KEY env)")
 
 // APIError holds a parsed Google API error object from the response body.
+// Type and Status both carry the Google RPC status name (e.g. "UNAVAILABLE");
+// Code may be numeric (Google RPC) or a string (Decisions API).
 type APIError struct {
 	Type    string
+	Status  string
 	Message string
 	Param   any
 	Code    any
+	Details []any
 }
 
 // Error implements the error interface.
@@ -46,7 +51,9 @@ type APICallError struct {
 	Retryable bool
 	Headers   http.Header
 	RequestID string
+	URL       string
 	Body      []byte
+	Details   []any
 	Truncated bool
 	Cause     error
 }
@@ -132,13 +139,16 @@ type ProviderErrorStructure struct {
 }
 
 // googleAPIErrorBody is the wire shape of a Google error response body.
+// Decisions API errors use a string code and omit status; stream errors may
+// carry a null code.
 //
-//	{ "error": { "code": <int>, "message": <string>, "status": <string> } }
+//	{ "error": { "code": <int|string|null>, "message": <string>, "status": <string>, "details": [...] } }
 type googleAPIErrorBody struct {
 	Error struct {
 		Code    any    `json:"code"`
 		Message string `json:"message"`
 		Status  string `json:"status"`
+		Details []any  `json:"details,omitempty"`
 	} `json:"error"`
 }
 
@@ -178,6 +188,7 @@ func buildAPICallError(resp *http.Response, body []byte, truncated bool, structu
 		Headers:   headers,
 		RequestID: requestID,
 		Body:      append([]byte(nil), body...),
+		Details:   apiErr.Details,
 		Truncated: truncated,
 		Cause:     parseErr,
 	}
@@ -200,7 +211,13 @@ func defaultParseGoogleError(input ErrorParseInput) (any, error) {
 	if decoded.Error.Message == "" {
 		return APIError{}, errors.New("google: error message missing")
 	}
-	return APIError{Message: decoded.Error.Message, Type: decoded.Error.Status, Code: decoded.Error.Code}, nil
+	return APIError{
+		Message: decoded.Error.Message,
+		Type:    decoded.Error.Status,
+		Status:  decoded.Error.Status,
+		Code:    decoded.Error.Code,
+		Details: decoded.Error.Details,
+	}, nil
 }
 
 func rawBodyFallbackMessage(status int, body []byte) string {
@@ -219,4 +236,91 @@ func defaultRetryableStatus(status int) bool {
 		return true
 	}
 	return status >= 500
+}
+
+// MapGoogleErrorStatusToHTTPStatusCode maps a Google RPC status name (such as
+// "UNAVAILABLE" or "RESOURCE_EXHAUSTED") to its HTTP status code equivalent.
+// It returns 0 when the status name is unknown. Mirrors
+// mapGoogleErrorStatusToHttpStatusCode in @ai-sdk/google.
+func MapGoogleErrorStatusToHTTPStatusCode(status string) int {
+	switch status {
+	case "CANCELLED":
+		return 499
+	case "INVALID_ARGUMENT", "FAILED_PRECONDITION", "OUT_OF_RANGE":
+		return 400
+	case "DEADLINE_EXCEEDED":
+		return 504
+	case "NOT_FOUND":
+		return 404
+	case "ALREADY_EXISTS", "ABORTED":
+		return 409
+	case "PERMISSION_DENIED":
+		return 403
+	case "UNAUTHENTICATED":
+		return 401
+	case "RESOURCE_EXHAUSTED":
+		return 429
+	case "UNIMPLEMENTED":
+		return 501
+	case "UNKNOWN", "INTERNAL", "DATA_LOSS":
+		return 500
+	case "UNAVAILABLE":
+		return 503
+	default:
+		return 0
+	}
+}
+
+// newStreamAPICallError builds an *APICallError from an error envelope received
+// inside a stream chunk, where no non-2xx HTTP response status is available.
+// An explicit numeric code takes precedence; otherwise statusCode is derived
+// from the Google RPC status name. Used by chat_stream.go error handling.
+func newStreamAPICallError(url string, code any, status string, message string, details []any, body []byte) *APICallError {
+	statusCode, ok := googleErrorNumericCode(code)
+	if !ok {
+		statusCode = MapGoogleErrorStatusToHTTPStatusCode(status)
+	}
+	return &APICallError{
+		URL:       url,
+		Message:   message,
+		Type:      status,
+		Status:    statusCode,
+		Code:      code,
+		Details:   details,
+		Retryable: defaultRetryableStatus(statusCode),
+		Body:      append([]byte(nil), body...),
+	}
+}
+
+func googleErrorNumericCode(code any) (int, bool) {
+	switch v := code.(type) {
+	case int:
+		return v, v > 0
+	case int32:
+		return int(v), v > 0
+	case int64:
+		if v <= 0 || v > math.MaxInt {
+			return 0, false
+		}
+		return int(v), true
+	case float32:
+		return floatToPositiveInt(float64(v))
+	case float64:
+		return floatToPositiveInt(v)
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil || n <= 0 || n > math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func floatToPositiveInt(f float64) (int, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 1 || f >= float64(math.MaxInt) {
+		return 0, false
+	}
+	return int(f), true
 }

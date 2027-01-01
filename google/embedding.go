@@ -52,6 +52,10 @@ func (m *googleEmbeddingModel) DoEmbed(ctx context.Context, opts EmbedOptions) (
 
 	rawOpts := cloneProviderOptions(opts.ProviderOptions)
 	embOpts := embeddingOptionsFromProviderOptions(rawOpts)
+	if embOpts.OutputDimensionality == nil && opts.Dimensions != nil {
+		dim := *opts.Dimensions
+		embOpts.OutputDimensionality = &dim
+	}
 	if embOpts.Content != nil && len(embOpts.Content) != len(opts.Values) {
 		return nil, InvalidPromptError{
 			Message: fmt.Sprintf("providerOptions.google.content length (%d) must match values length (%d)",

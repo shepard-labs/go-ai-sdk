@@ -4,10 +4,92 @@
 package internal
 
 // ConvertJSONSchemaToOpenAPISchema is the public re-export of the
-// package-private conversion function. The tools subpackage and the
-// language model call this for responseSchema and tool parameter conversion.
+// package-private conversion function. It is retained for responseSchema
+// conversion in the language model until responseJsonSchema migration.
 func ConvertJSONSchemaToOpenAPISchema(schema any) any {
 	return convertJSONSchemaToOpenAPISchema(schema)
+}
+
+// SanitizeResponseJSONSchema recursively replaces `const` with a single-value
+// `enum` in the JSON Schema locations supported by Google because Google's
+// responseJsonSchema does not support `const`. All other schema properties
+// (including `propertyOrdering`, `$defs`, `$ref`, and `enum`) are preserved,
+// and the input schema is never mutated.
+func SanitizeResponseJSONSchema(schema any) any {
+	return sanitizeSchemaValue(schema)
+}
+
+func sanitizeSchemaValue(v any) any {
+	switch val := v.(type) {
+	case nil:
+		return nil
+	case bool:
+		return val
+	case map[string]any:
+		return sanitizeSchemaObject(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = sanitizeSchemaValue(item)
+		}
+		return out
+	default:
+		return val
+	}
+}
+
+func sanitizeSchemaObject(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		switch k {
+		case "const", "properties", "items", "additionalProperties",
+			"anyOf", "oneOf", "allOf", "$defs", "definitions":
+			continue
+		default:
+			out[k] = v
+		}
+	}
+
+	if c, ok := m["const"]; ok {
+		out["enum"] = []any{c}
+	}
+	if v, ok := m["properties"]; ok && v != nil {
+		out["properties"] = sanitizeSchemaDefinitions(v)
+	}
+	if v, ok := m["items"]; ok && v != nil {
+		out["items"] = sanitizeSchemaValue(v)
+	}
+	if v, ok := m["additionalProperties"]; ok && v != nil {
+		if b, isBool := v.(bool); isBool {
+			out["additionalProperties"] = b
+		} else {
+			out["additionalProperties"] = sanitizeSchemaValue(v)
+		}
+	}
+	for _, key := range []string{"anyOf", "oneOf", "allOf"} {
+		if v, ok := m[key]; ok && v != nil {
+			out[key] = sanitizeSchemaValue(v)
+		}
+	}
+	for _, key := range []string{"$defs", "definitions"} {
+		if v, ok := m[key]; ok && v != nil {
+			out[key] = sanitizeSchemaDefinitions(v)
+		}
+	}
+
+	return out
+}
+
+func sanitizeSchemaDefinitions(v any) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v
+	}
+	out := make(map[string]any, len(m))
+	for name, def := range m {
+		out[name] = sanitizeSchemaValue(def)
+	}
+	return out
 }
 
 // convertJSONSchemaToOpenAPISchema converts a JSON Schema 7 (subset) value to

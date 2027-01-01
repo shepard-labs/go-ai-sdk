@@ -1,10 +1,15 @@
 package google
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,10 +18,58 @@ const (
 	defaultProviderName               = "google.generative-ai"
 	defaultMaxResponseBodyBytes int64 = 32 << 20
 	defaultMaxErrorBodyBytes    int64 = 1 << 20
-	defaultMaxEmbeddingsPerCall       = 2048
-	defaultMaxImagesPerCall           = 10
+	defaultMaxEmbeddingsPerCall       = 100
+	defaultMaxImagesPerCall           = 1
 	defaultMaxVideosPerCall           = 4
 )
+
+var (
+	googleFilesURLPattern   = regexp.MustCompile(`^https://generativelanguage\.googleapis\.com/v1beta/files/.*$`)
+	youtubeWatchURLPattern  = regexp.MustCompile(`^https://(www\.)?youtube\.com/watch\?v=[\w-]+(?:&[\w=&.-]*)?$`)
+	youtubeShortURLPattern  = regexp.MustCompile(`^https://youtu\.be/[\w-]+(?:\?[\w=&.-]*)?$`)
+	externalHTTPSURLPattern = regexp.MustCompile(`^https://.*$`)
+	gemini20ModelPattern    = regexp.MustCompile(`(?i)(^|[/.])gemini-2\.0(?:[.-]|$)`)
+
+	defaultIDCounter atomic.Uint64
+)
+
+var supportedExternalURLMediaTypes = []string{
+	"text/html",
+	"text/css",
+	"text/plain",
+	"text/xml",
+	"text/csv",
+	"text/rtf",
+	"text/javascript",
+	"application/json",
+	"application/pdf",
+	"image/bmp",
+	"image/jpeg",
+	"image/png",
+	"image/webp",
+	"video/mp4",
+	"video/mpeg",
+	"video/quicktime",
+	"video/avi",
+	"video/x-flv",
+	"video/mpg",
+	"video/webm",
+	"video/wmv",
+	"video/3gpp",
+}
+
+func defaultGenerateID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("id_%d", defaultIDCounter.Add(1))
+}
+
+func supportsExternalFileURLs(modelID string) bool {
+	id := strings.TrimSpace(modelID)
+	return geminiModelPattern.MatchString(id) && !gemini20ModelPattern.MatchString(id)
+}
 
 // Google is the default Provider instance. It reads the API key from the
 // GOOGLE_GENERATIVE_AI_API_KEY environment variable.
@@ -30,6 +83,11 @@ type ProviderSettings struct {
 	// APIKey is the Google API key. When empty, the GOOGLE_GENERATIVE_AI_API_KEY
 	// environment variable is used.
 	APIKey string
+	// APIKeyResolver dynamically resolves the Google API key on every outgoing
+	// HTTP request (including retries and polling loops). When non-nil, it takes
+	// precedence over APIKey and the GOOGLE_GENERATIVE_AI_API_KEY environment
+	// variable, and exempts CreateGoogle from returning ErrMissingAPIKey.
+	APIKeyResolver func(context.Context) (string, error)
 	// Headers are merged into every outgoing request.
 	Headers http.Header
 	// QueryParams are merged into every request URL.
@@ -49,7 +107,7 @@ type ProviderSettings struct {
 	// MaxErrorResponseBytes caps the error response body size (default: 1 MiB).
 	MaxErrorResponseBytes int64
 	// MaxEmbeddingsPerCall limits the number of embedding values per batch call
-	// (default: 2048).
+	// (default: 100).
 	MaxEmbeddingsPerCall int
 	// SupportsParallelEmbeddingCalls controls whether the embedding model
 	// advertises parallel-call support (default: true).
@@ -86,14 +144,16 @@ type googleProvider struct {
 	useVertexAIHeaders             bool
 	errorStructure                 ProviderErrorStructure
 	apiKey                         string
+	apiKeyResolver                 func(context.Context) (string, error)
+	disableHeaderAuth              bool
 	err                            error
 }
 
 // CreateGoogle creates a Google Generative AI provider.
 //
-// If APIKey is empty and GOOGLE_GENERATIVE_AI_API_KEY is not set, the
-// returned Provider's Err() returns ErrMissingAPIKey and every model call
-// fails without issuing HTTP requests.
+// If APIKeyResolver is nil, APIKey is empty, and GOOGLE_GENERATIVE_AI_API_KEY
+// is not set, the returned Provider's Err() returns ErrMissingAPIKey and every
+// model call fails without issuing HTTP requests.
 func CreateGoogle(settings ProviderSettings) Provider {
 	baseURL := settings.BaseURL
 	if baseURL == "" {
@@ -128,6 +188,8 @@ func CreateGoogle(settings ProviderSettings) Provider {
 		useVertexAIHeaders:             settings.UseVertexAIHeaders,
 		errorStructure:                 settings.ErrorStructure,
 		apiKey:                         apiKey,
+		apiKeyResolver:                 settings.APIKeyResolver,
+		disableHeaderAuth:              settings.DisableHeaderAuth,
 	}
 
 	if p.logger == nil {
@@ -135,6 +197,9 @@ func CreateGoogle(settings ProviderSettings) Provider {
 	}
 	if p.fetch == nil {
 		p.fetch = defaultHTTPClient()
+	}
+	if p.generateID == nil {
+		p.generateID = defaultGenerateID
 	}
 	if p.maxEmbeddingsPerCall <= 0 {
 		p.maxEmbeddingsPerCall = defaultMaxEmbeddingsPerCall
@@ -147,16 +212,36 @@ func CreateGoogle(settings ProviderSettings) Provider {
 	// UseHeaderAuth defaults to true (sending x-goog-api-key). The caller must
 	// explicitly set DisableHeaderAuth to opt out; because UseHeaderAuth is bool
 	// its zero value would mean "disabled", so we treat the zero value as enabled.
-	if apiKey != "" && !settings.DisableHeaderAuth {
+	// When APIKeyResolver is set, x-goog-api-key is resolved dynamically per request.
+	if settings.APIKeyResolver == nil && apiKey != "" && !settings.DisableHeaderAuth {
 		p.headers.Set("x-goog-api-key", apiKey)
 	}
-	p.headers.Set("User-Agent", "ai-sdk-go/google/"+Version)
+	p.headers.Set("User-Agent", "ai-sdk-go-google/"+Version)
 
-	if apiKey == "" {
+	if apiKey == "" && settings.APIKeyResolver == nil {
 		p.err = ErrMissingAPIKey
 	}
 
 	return p
+}
+
+// resolveAPIKey returns the API key for an outgoing request, invoking
+// apiKeyResolver on every call when configured.
+func (p *googleProvider) resolveAPIKey(ctx context.Context) (string, error) {
+	if p.apiKeyResolver == nil {
+		return p.apiKey, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key, err := p.apiKeyResolver(ctx)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(key) == "" {
+		return "", ErrMissingAPIKey
+	}
+	return key, nil
 }
 
 // defaultRetryOptions resolves user-supplied RetryOptions into a fully populated
@@ -249,6 +334,23 @@ func (p *googleProvider) Speech(modelID string) SpeechModel {
 	return p.speechModel(modelID)
 }
 
+func (p *googleProvider) DecisionModel(modelID string) DecisionModel {
+	return &googleDecisionModel{provider: p, modelID: modelID}
+}
+
+// EvaluationModel is a deprecated alias for DecisionModel.
+func (p *googleProvider) EvaluationModel(modelID string) DecisionModel {
+	return p.DecisionModel(modelID)
+}
+
+func (p *googleProvider) ExtractionModel(modelID string) ExtractionModel {
+	return newExtractionModel(p, modelID)
+}
+
+func (p *googleProvider) Batch() Batch {
+	return newBatchClient(p)
+}
+
 func (p *googleProvider) Files() Files {
 	return p.filesClient()
 }
@@ -257,19 +359,35 @@ func (p *googleProvider) Tools() ToolFactories {
 	return p.toolFactories()
 }
 
-// SupportURLs returns the URL patterns that Google language models support as
-// file inputs. This is a provider-level method; individual model structs delegate
-// to it.
+// SupportURLs returns the wildcard URL patterns that Google language models
+// support as file inputs. The canonical Google Files API endpoint is always
+// included, even when a custom BaseURL is configured.
 func (p *googleProvider) SupportURLs() map[string][]*regexp.Regexp {
-	// Escape the base URL for use in a regexp literal.
-	escaped := regexp.QuoteMeta(p.baseURL)
-	return map[string][]*regexp.Regexp{
-		"*": {
-			regexp.MustCompile(`^` + escaped + `/files/.*$`),
-			regexp.MustCompile(`^https://(www\.)?youtube\.com/watch\?v=[\w-]+(?:&[\w=&.-]*)?$`),
-			regexp.MustCompile(`^https://youtu\.be/[\w-]+(?:\?[\w=&.-]*)?$`),
-		},
+	patterns := []*regexp.Regexp{googleFilesURLPattern}
+	if p.baseURL != defaultBaseURL {
+		// Escape the base URL for use in a regexp literal.
+		escaped := regexp.QuoteMeta(p.baseURL)
+		patterns = append(patterns, regexp.MustCompile(`^`+escaped+`/files/.*$`))
 	}
+	patterns = append(patterns, youtubeWatchURLPattern, youtubeShortURLPattern)
+	return map[string][]*regexp.Regexp{
+		"*": patterns,
+	}
+}
+
+// SupportURLsForModel returns the URL patterns supported as file inputs for the
+// given model ID. In addition to the wildcard patterns from SupportURLs, Gemini
+// models excluding the Gemini 2.0 family accept the documented external HTTPS
+// file MIME types.
+func (p *googleProvider) SupportURLsForModel(modelID string) map[string][]*regexp.Regexp {
+	urls := p.SupportURLs()
+	if !supportsExternalFileURLs(modelID) {
+		return urls
+	}
+	for _, mediaType := range supportedExternalURLMediaTypes {
+		urls[mediaType] = []*regexp.Regexp{externalHTTPSURLPattern}
+	}
+	return urls
 }
 
 // ---- factory helpers (delegate to model_stubs.go) ----

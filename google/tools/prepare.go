@@ -11,7 +11,9 @@ package tools
 
 import (
 	"encoding/json"
+	"regexp"
 	"sort"
+	"strings"
 
 	"github.com/shepard-labs/go-ai-sdk/google/internal"
 )
@@ -67,42 +69,61 @@ type Warning struct {
 // PrepareTools converts a slice of [ToolView] into the wire tools[] entries
 // plus an optional toolConfig.
 func PrepareTools(input []ToolView, opts PrepareToolsOpts) ([]internal.APITool, *internal.APIToolConfig, []Warning, error) {
+	// NONE only disables function calling in the Google API. Provider tools
+	// must be omitted so they cannot execute server-side. Keep function
+	// declarations for conversation history containing function calls.
+	if opts.ToolChoice != nil && opts.ToolChoice.Type == "none" {
+		functionOnly := make([]ToolView, 0, len(input))
+		for _, t := range input {
+			if !IsProviderTool(t) {
+				functionOnly = append(functionOnly, t)
+			}
+		}
+		input = functionOnly
+	}
+
 	if len(input) == 0 {
 		return nil, nil, nil, nil
 	}
+
+	caps := getToolCapabilities(opts.ModelID)
 
 	var providerTools []ToolView
 	var functionTools []ToolView
 	var warnings []Warning
 	for _, t := range input {
-		if isProviderTool(t) {
+		if IsProviderTool(t) {
 			providerTools = append(providerTools, t)
 		} else {
 			functionTools = append(functionTools, t)
 		}
 	}
 
-	gemini3 := isGemini3(opts.ModelID)
-
 	// Mixed-tools check.
-	if len(providerTools) > 0 && len(functionTools) > 0 && !gemini3 {
+	if len(providerTools) > 0 && len(functionTools) > 0 && !caps.supportsMixedTools {
 		warnings = append(warnings, Warning{
 			Type:    "unsupported",
-			Feature: "mixed function and provider tools on pre-Gemini-3 models",
-			Message: "mixed tools require Gemini 3+; the function tools will be ignored",
+			Feature: "combination of function and provider-defined tools",
+			Message: "combination of function and provider-defined tools is not supported on this model; function tools will be ignored",
 		})
-		// Per spec, drop function tools; emit provider tools only.
+		// Mixed tools are unsupported on this model: drop function tools and
+		// emit supported provider tools only.
 		functionTools = nil
 	}
 
 	out := make([]internal.APITool, 0, len(input))
+	emittedProviderTools := make([]ToolView, 0, len(providerTools))
 	for _, t := range providerTools {
-		wire, ws, err := providerToolWire(t, opts)
-		if err != nil {
-			return nil, nil, append(warnings, ws...), err
-		}
+		wire, keep, ws, err := providerToolWire(t, opts, caps)
 		warnings = append(warnings, ws...)
+		if err != nil {
+			return nil, nil, warnings, err
+		}
+		if !keep {
+			continue
+		}
 		out = append(out, wire)
+		emittedProviderTools = append(emittedProviderTools, t)
 	}
 	if len(functionTools) > 0 {
 		decls := make([]map[string]any, 0, len(functionTools))
@@ -112,7 +133,11 @@ func PrepareTools(input []ToolView, opts PrepareToolsOpts) ([]internal.APITool, 
 		out = append(out, internal.APITool{Body: map[string]any{"functionDeclarations": decls}})
 	}
 
-	cfg, ws, err := buildToolConfig(functionTools, providerTools, opts)
+	if len(out) == 0 {
+		return nil, nil, warnings, nil
+	}
+
+	cfg, ws, err := buildToolConfig(functionTools, emittedProviderTools, opts, caps)
 	if err != nil {
 		return nil, nil, append(warnings, ws...), err
 	}
@@ -120,35 +145,68 @@ func PrepareTools(input []ToolView, opts PrepareToolsOpts) ([]internal.APITool, 
 	return out, cfg, warnings, nil
 }
 
-// isGemini3 reports whether the model is Gemini 3 or newer. Mirrors
-// google.IsGemini3ForTools but lives here to avoid the import cycle.
+var (
+	gemini1ModelPattern          = regexp.MustCompile(`(?i)(^|[/.])gemini-1(?:[.-]|$)`)
+	gemini2ModelPattern          = regexp.MustCompile(`(?i)(^|[/.])gemini-2(?:[.-]|$)`)
+	gemini25ModelPattern         = regexp.MustCompile(`(?i)(^|[/.])gemini-2\.5(?:[.-]|$)`)
+	geminiModelPattern           = regexp.MustCompile(`(?i)(^|[/.])gemini-`)
+	geminiProLegacyPattern       = regexp.MustCompile(`(?i)(^|[/.])gemini-pro(?:-vision)?$`)
+	geminiRobotics15Pattern      = regexp.MustCompile(`(?i)(^|[/.])gemini-robotics-er-1\.5(?:[.-]|$)`)
+	geminiImageModelPattern      = regexp.MustCompile(`(?i)(^|[/.])gemini-.*-image`)
+	geminiNanoBananaModelPattern = regexp.MustCompile(`(?i)(^|[/.])gemini-nano-banana`)
+	nanoBananaModelPattern       = regexp.MustCompile(`(?i)(^|[/.])nano-banana`)
+)
+
+type toolCapabilities struct {
+	supportsProviderTools bool
+	supportsFileSearch    bool
+	supportsMixedTools    bool
+	isImageModel          bool
+}
+
+// getToolCapabilities classifies model tool capabilities by excluding known
+// older Gemini generations (forward-compatible denylist) with boundary-aware
+// matching (`^`, `/`, `.`), so unknown future generations and aliases default
+// to Gemini 3+ behavior. Mirrors upstream getGoogleModelCapabilities plus the
+// per-model image tool exclusions.
+func getToolCapabilities(modelID string) toolCapabilities {
+	isGeminiModel := geminiModelPattern.MatchString(modelID)
+	gemini3 := isGemini3(modelID)
+	imageModel := isImageToolModel(modelID)
+
+	return toolCapabilities{
+		supportsProviderTools: (isGeminiModel && !isKnownPreGemini2Model(modelID)) ||
+			strings.Contains(strings.ToLower(modelID), "nano-banana"),
+		supportsFileSearch: gemini25ModelPattern.MatchString(modelID) || gemini3,
+		supportsMixedTools: gemini3 && !imageModel,
+		isImageModel:       imageModel,
+	}
+}
+
+func isKnownPreGemini2Model(modelID string) bool {
+	return gemini1ModelPattern.MatchString(modelID) ||
+		geminiProLegacyPattern.MatchString(modelID) ||
+		geminiRobotics15Pattern.MatchString(modelID)
+}
+
+func isImageToolModel(modelID string) bool {
+	return geminiImageModelPattern.MatchString(modelID) ||
+		geminiNanoBananaModelPattern.MatchString(modelID) ||
+		nanoBananaModelPattern.MatchString(modelID)
+}
+
+// isGemini3 reports whether the model has Gemini 3+ generation features
+// (forward-compatible older-generation denylist with boundary-aware matching).
+// It lives here to avoid an import cycle with the parent google package.
 func isGemini3(modelID string) bool {
-	// Use a simple case-insensitive prefix match; we only check for the
-	// "gemini-3" family prefix here. The full predicate is in the parent
-	// package for richer semantics.
-	if len(modelID) < 8 {
-		return false
-	}
-	prefix := modelID
-	if len(prefix) > 8 {
-		prefix = prefix[:8]
-	}
-	// Cheap case-fold for the common ASCII case.
-	if prefix[7] >= 'A' && prefix[7] <= 'Z' {
-		prefix = prefix[:7] + string(prefix[7]+32)
-	}
-	return prefix == "gemini-3" || hasGemini3DotPrefix(modelID)
+	return geminiModelPattern.MatchString(modelID) &&
+		!isKnownPreGemini2Model(modelID) &&
+		!gemini2ModelPattern.MatchString(modelID)
 }
 
-func hasGemini3DotPrefix(modelID string) bool {
-	if len(modelID) < 9 {
-		return false
-	}
-	return modelID[:9] == "gemini-3." || modelID[:9] == "GEMINI-3." ||
-		(modelID[0] == 'g' && modelID[:9] == "gemini-3.")
-}
-
-func isProviderTool(t ToolView) bool {
+// IsProviderTool reports whether t is a provider-executed Google tool, either
+// explicitly typed "provider" or named with the "google." ID prefix.
+func IsProviderTool(t ToolView) bool {
 	if t.Type == "provider" {
 		return true
 	}
@@ -159,14 +217,26 @@ func isProviderTool(t ToolView) bool {
 	return false
 }
 
-func providerToolWire(t ToolView, opts PrepareToolsOpts) (internal.APITool, []Warning, error) {
+func providerToolWire(t ToolView, opts PrepareToolsOpts, caps toolCapabilities) (internal.APITool, bool, []Warning, error) {
 	var warnings []Warning
 	id := t.ID
 	if id == "" {
 		id = t.Type
 	}
+
+	unsupported := func(details string) (internal.APITool, bool, []Warning, error) {
+		return internal.APITool{}, false, []Warning{{
+			Type:    "unsupported",
+			Feature: "provider-defined tool " + id,
+			Details: details,
+		}}, nil
+	}
+
 	switch id {
 	case "google.google_search":
+		if !caps.supportsProviderTools {
+			return unsupported("Google Search requires Gemini 2.0 or newer.")
+		}
 		body := map[string]any{"googleSearch": map[string]any{}}
 		if args, ok := t.ArgsSchema.(GoogleSearchArgs); ok {
 			filled := fillGoogleSearchArgs(args)
@@ -174,14 +244,32 @@ func providerToolWire(t ToolView, opts PrepareToolsOpts) (internal.APITool, []Wa
 				body["googleSearch"] = filled
 			}
 		}
-		return internal.APITool{Body: body}, warnings, nil
+		return internal.APITool{Body: body}, true, warnings, nil
 	case "google.enterprise_web_search":
-		return internal.APITool{Body: map[string]any{"enterpriseWebSearch": map[string]any{}}}, warnings, nil
+		if !caps.supportsProviderTools {
+			return unsupported("Enterprise Web Search requires Gemini 2.0 or newer.")
+		}
+		return internal.APITool{Body: map[string]any{"enterpriseWebSearch": map[string]any{}}}, true, warnings, nil
 	case "google.url_context":
-		return internal.APITool{Body: map[string]any{"urlContext": map[string]any{}}}, warnings, nil
+		if !caps.supportsProviderTools {
+			return unsupported("URL context requires Gemini 2.0 or newer.")
+		}
+		if caps.isImageModel {
+			return unsupported("URL context is not supported on image generation models.")
+		}
+		return internal.APITool{Body: map[string]any{"urlContext": map[string]any{}}}, true, warnings, nil
 	case "google.code_execution":
-		return internal.APITool{Body: map[string]any{"codeExecution": map[string]any{}}}, warnings, nil
+		if !caps.supportsProviderTools {
+			return unsupported("Code execution requires Gemini 2.0 or newer.")
+		}
+		if caps.isImageModel {
+			return unsupported("Code execution is not supported on image generation models.")
+		}
+		return internal.APITool{Body: map[string]any{"codeExecution": map[string]any{}}}, true, warnings, nil
 	case "google.file_search":
+		if !caps.supportsFileSearch {
+			return unsupported("The file search tool is only supported with Gemini 2.5 models and Gemini 3 or newer models.")
+		}
 		body := map[string]any{"fileSearch": map[string]any{}}
 		if args, ok := t.ArgsSchema.(FileSearchArgs); ok {
 			filled := fillFileSearchArgs(args)
@@ -189,17 +277,23 @@ func providerToolWire(t ToolView, opts PrepareToolsOpts) (internal.APITool, []Wa
 				body["fileSearch"] = filled
 			}
 		}
-		return internal.APITool{Body: body}, warnings, nil
+		return internal.APITool{Body: body}, true, warnings, nil
 	case "google.google_maps":
-		return internal.APITool{Body: map[string]any{"googleMaps": map[string]any{}}}, warnings, nil
+		if !caps.supportsProviderTools {
+			return unsupported("The Google Maps grounding tool is not supported with Gemini models other than Gemini 2 or newer.")
+		}
+		return internal.APITool{Body: map[string]any{"googleMaps": map[string]any{}}}, true, warnings, nil
 	case "google.vertex_rag_store":
+		if !caps.supportsProviderTools {
+			return unsupported("The RAG store tool requires Gemini 2.0 or newer.")
+		}
 		if !opts.IsVertexProvider {
 			warnings = append(warnings, Warning{
 				Type:    "other",
 				Feature: "vertexRagStore",
 				Message: "vertexRagStore is Vertex-only and will be ignored on the public Gemini API",
 			})
-			return internal.APITool{Body: map[string]any{"retrieval": map[string]any{}}}, warnings, nil
+			return internal.APITool{Body: map[string]any{"retrieval": map[string]any{}}}, true, warnings, nil
 		}
 		body := map[string]any{
 			"retrieval": map[string]any{
@@ -215,16 +309,16 @@ func providerToolWire(t ToolView, opts PrepareToolsOpts) (internal.APITool, []Wa
 				rag["similarity_top_k"] = *args.TopK
 			}
 		}
-		return internal.APITool{Body: body}, warnings, nil
+		return internal.APITool{Body: body}, true, warnings, nil
 	default:
 		// Unknown provider tool id: fall through to passthrough wrapping.
 		if t.ArgsSchema != nil {
 			b, _ := json.Marshal(t.ArgsSchema)
 			var inner any
 			_ = json.Unmarshal(b, &inner)
-			return internal.APITool{Body: map[string]any{t.Name: inner}}, warnings, nil
+			return internal.APITool{Body: map[string]any{t.Name: inner}}, true, warnings, nil
 		}
-		return internal.APITool{Body: map[string]any{t.Name: map[string]any{}}}, warnings, nil
+		return internal.APITool{Body: map[string]any{t.Name: map[string]any{}}}, true, warnings, nil
 	}
 }
 
@@ -234,19 +328,21 @@ func functionDeclaration(t ToolView) map[string]any {
 		decl["description"] = t.Description
 	}
 	if t.InputSchema != nil {
-		decl["parameters"] = internal.ConvertJSONSchemaToOpenAPISchema(t.InputSchema)
+		// Emit native JSON Schema verbatim so $defs/$ref, propertyOrdering,
+		// const, minItems/maxItems, etc. are not stripped by OpenAPI conversion.
+		decl["parametersJsonSchema"] = t.InputSchema
 	}
 	return decl
 }
 
-func buildToolConfig(functionTools, providerTools []ToolView, opts PrepareToolsOpts) (*internal.APIToolConfig, []Warning, error) {
+func buildToolConfig(functionTools, providerTools []ToolView, opts PrepareToolsOpts, caps toolCapabilities) (*internal.APIToolConfig, []Warning, error) {
 	var warnings []Warning
 	if len(functionTools) == 0 && len(providerTools) == 0 {
 		return nil, warnings, nil
 	}
 	var cfg internal.APIToolConfig
-	gemini3 := isGemini3(opts.ModelID)
 	mixed := len(functionTools) > 0 && len(providerTools) > 0
+	mixedGemini3 := mixed && caps.supportsMixedTools
 
 	if len(functionTools) > 0 {
 		anyStrict := false
@@ -256,7 +352,7 @@ func buildToolConfig(functionTools, providerTools []ToolView, opts PrepareToolsO
 				break
 			}
 		}
-		mode, allowed := toolChoiceToMode(opts.ToolChoice, anyStrict, mixed && gemini3)
+		mode, allowed := toolChoiceToMode(opts.ToolChoice, anyStrict, mixedGemini3)
 		if mode != "" {
 			cfg.FunctionCallingConfig = &internal.APIFunctionCallingConfig{Mode: mode, AllowedFunctionNames: allowed}
 		} else if len(allowed) > 0 {
@@ -277,7 +373,7 @@ func buildToolConfig(functionTools, providerTools []ToolView, opts PrepareToolsO
 		}
 	}
 
-	if mixed && gemini3 && !opts.IsVertexProvider {
+	if mixedGemini3 && !opts.IsVertexProvider {
 		b := true
 		cfg.IncludeServerSideToolInvocations = &b
 	}
@@ -290,31 +386,24 @@ func buildToolConfig(functionTools, providerTools []ToolView, opts PrepareToolsO
 
 func toolChoiceToMode(choice *ToolChoiceView, anyStrict, mixedGemini3 bool) (string, []string) {
 	if choice == nil {
-		if mixedGemini3 {
-			return "VALIDATED", nil
-		}
-		if anyStrict {
+		if mixedGemini3 || anyStrict {
 			return "VALIDATED", nil
 		}
 		return "", nil
 	}
 	switch choice.Type {
 	case "auto":
-		if anyStrict {
+		if mixedGemini3 || anyStrict {
 			return "VALIDATED", nil
 		}
 		return "AUTO", nil
 	case "none":
 		return "NONE", nil
 	case "required":
-		if anyStrict {
-			return "VALIDATED", nil
-		}
+		// Forced choices must always use ANY, even when strict tools are set:
+		// VALIDATED allows the model to return text without calling a tool.
 		return "ANY", nil
 	case "tool":
-		if anyStrict {
-			return "VALIDATED", []string{choice.ToolName}
-		}
 		return "ANY", []string{choice.ToolName}
 	}
 	return "", nil

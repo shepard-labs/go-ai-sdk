@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -248,15 +249,15 @@ func TestBuildChatRequest_ResponseFormatJSON_Schema(t *testing.T) {
 	if gc["responseMimeType"] != "application/json" {
 		t.Errorf("responseMimeType = %v, want application/json", gc["responseMimeType"])
 	}
-	rs, ok := gc["responseSchema"].(map[string]any)
+	rs, ok := gc["responseJsonSchema"].(map[string]any)
 	if !ok {
-		t.Fatalf("responseSchema: %T", gc["responseSchema"])
+		t.Fatalf("responseJsonSchema: %T", gc["responseJsonSchema"])
 	}
 	if rs["type"] != "object" {
-		t.Errorf("responseSchema.type = %v", rs["type"])
+		t.Errorf("responseJsonSchema.type = %v", rs["type"])
 	}
 	if rs["title"] != "x" {
-		t.Errorf("responseSchema.title = %v, want x", rs["title"])
+		t.Errorf("responseJsonSchema.title = %v, want x", rs["title"])
 	}
 }
 
@@ -305,8 +306,8 @@ func TestBuildChatRequest_Reasoning_NoneOnGemini3(t *testing.T) {
 	body, _, _, _ := lm.buildChatRequest(args, opts, contents, system)
 	gc := body["generationConfig"].(map[string]any)
 	tc := gc["thinkingConfig"].(map[string]any)
-	if tc["thinkingLevel"] != "minimal" {
-		t.Errorf("thinkingLevel = %v, want minimal (none→minimal)", tc["thinkingLevel"])
+	if tc["thinkingLevel"] != "low" {
+		t.Errorf("thinkingLevel = %v, want low (none→low on Pro)", tc["thinkingLevel"])
 	}
 }
 
@@ -880,8 +881,8 @@ func TestMapReasoningForModel(t *testing.T) {
 		t.Errorf("g3 xhigh: %+v, want high", g3x)
 	}
 	g3none := mapReasoningForModel(ModelGemini3ProPreview, "none", nil, nil)
-	if g3none.ThinkingLevel != "minimal" {
-		t.Errorf("g3 none: %+v, want minimal", g3none)
+	if g3none.ThinkingLevel != "low" {
+		t.Errorf("g3 none: %+v, want low", g3none)
 	}
 }
 
@@ -939,4 +940,456 @@ func TestIsVertexProvider_ByBaseURL(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWave3A_ThinkingConfigPrecedenceAndLevels(t *testing.T) {
+	p := newTestProvider(t, nil)
+
+	t.Run("provider options win over opts.Reasoning", func(t *testing.T) {
+		lm := &googleLanguageModel{provider: p, modelID: ModelGemini3ProPreview}
+		opts := GenerateOptions{
+			Reasoning: "none",
+			ProviderOptions: ProviderOptions{
+				"google": map[string]any{
+					"thinkingConfig": map[string]any{"thinkingLevel": "high"},
+				},
+			},
+			Messages: []Message{UserMessage{Content: []UserContent{TextContent{Text: "hi"}}}},
+		}
+		args, err := lm.getArgs(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if args.Options.ThinkingConfig.ThinkingLevel != "high" {
+			t.Errorf("thinkingLevel = %q, want high (provider option wins)", args.Options.ThinkingConfig.ThinkingLevel)
+		}
+		if len(args.Warnings) != 0 {
+			t.Errorf("expected no warnings when provider option wins, got %+v", args.Warnings)
+		}
+	})
+
+	t.Run("gemini 2.5 pro none clamps to 128 with warning", func(t *testing.T) {
+		lm := &googleLanguageModel{provider: p, modelID: "gemini-2.5-pro"}
+		args, err := lm.getArgs(GenerateOptions{Reasoning: "none"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if args.Options.ThinkingConfig == nil || args.Options.ThinkingConfig.ThinkingBudget == nil || *args.Options.ThinkingConfig.ThinkingBudget != 128 {
+			t.Fatalf("thinkingBudget = %+v, want 128", args.Options.ThinkingConfig)
+		}
+		if args.Options.ThinkingConfig.ThinkingLevel != "" {
+			t.Errorf("must not emit thinkingLevel alongside budget, got %q", args.Options.ThinkingConfig.ThinkingLevel)
+		}
+		if len(args.Warnings) == 0 || args.Warnings[0].Type != "compatibility" {
+			t.Errorf("expected compatibility warning, got %+v", args.Warnings)
+		}
+	})
+
+	t.Run("gemini 4 hydrogen and helium preserve xhigh", func(t *testing.T) {
+		for _, id := range []string{ModelGemini4Hydrogen, ModelGemini4Neon, ModelGeminiHelium} {
+			lm := &googleLanguageModel{provider: p, modelID: id}
+			args, err := lm.getArgs(GenerateOptions{Reasoning: "xhigh"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if args.Options.ThinkingConfig.ThinkingLevel != "xhigh" {
+				t.Errorf("%s xhigh -> %q, want xhigh", id, args.Options.ThinkingConfig.ThinkingLevel)
+			}
+			if args.Options.ThinkingConfig.ThinkingBudget != nil {
+				t.Errorf("%s must not set thinkingBudget", id)
+			}
+		}
+	})
+
+	t.Run("nano banana 3 rounds low down to minimal with warning", func(t *testing.T) {
+		lm := &googleLanguageModel{provider: p, modelID: ModelGeminiNanoBanana3}
+		args, err := lm.getArgs(GenerateOptions{Reasoning: "low"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if args.Options.ThinkingConfig.ThinkingLevel != "minimal" {
+			t.Errorf("got %q, want minimal", args.Options.ThinkingConfig.ThinkingLevel)
+		}
+		if len(args.Warnings) == 0 || args.Warnings[0].Type != "compatibility" {
+			t.Errorf("expected compatibility warning, got %+v", args.Warnings)
+		}
+	})
+}
+
+func TestWave3A_Gemini25PenaltiesOmittedOnNonVertex(t *testing.T) {
+	fp, pp := 0.5, 0.2
+	opts := GenerateOptions{
+		FrequencyPenalty: &fp,
+		PresencePenalty:  &pp,
+		Messages:         []Message{UserMessage{Content: []UserContent{TextContent{Text: "hi"}}}},
+	}
+	p := newTestProvider(t, nil)
+	lm := &googleLanguageModel{provider: p, modelID: "gemini-2.5-flash"}
+
+	body, _, warnings, err := lm.buildChatRequest(getArgsResult{IsVertex: false}, opts, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gc, _ := body["generationConfig"].(map[string]any)
+	if _, ok := gc["frequencyPenalty"]; ok {
+		t.Errorf("frequencyPenalty should be omitted on non-Vertex 2.5")
+	}
+	if _, ok := gc["presencePenalty"]; ok {
+		t.Errorf("presencePenalty should be omitted on non-Vertex 2.5")
+	}
+	if len(warnings) != 2 {
+		t.Errorf("warnings = %+v, want 2 unsupported penalty warnings", warnings)
+	}
+
+	bodyV, _, warningsV, err := lm.buildChatRequest(getArgsResult{IsVertex: true}, opts, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcV := bodyV["generationConfig"].(map[string]any)
+	if gcV["frequencyPenalty"] != 0.5 || gcV["presencePenalty"] != 0.2 {
+		t.Errorf("Vertex 2.5 should keep penalties, got %+v", gcV)
+	}
+	if len(warningsV) != 0 {
+		t.Errorf("unexpected Vertex warnings: %+v", warningsV)
+	}
+}
+
+func TestWave3A_StandaloneThresholdExpandsFourCategories(t *testing.T) {
+	p := newTestProvider(t, nil)
+	lm := &googleLanguageModel{provider: p, modelID: ModelGemini35Flash}
+	args, err := lm.getArgs(GenerateOptions{
+		ProviderOptions: ProviderOptions{"google": map[string]any{"threshold": "BLOCK_ONLY_HIGH"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(args.Options.SafetySettings) != 4 {
+		t.Fatalf("safetySettings len = %d, want 4", len(args.Options.SafetySettings))
+	}
+	for _, s := range args.Options.SafetySettings {
+		if s.Threshold != "BLOCK_ONLY_HIGH" {
+			t.Errorf("category %s threshold = %q, want BLOCK_ONLY_HIGH", s.Category, s.Threshold)
+		}
+	}
+}
+
+func TestWave3A_PromptBlockFeedbackAndCandidateLess(t *testing.T) {
+	p := newTestProvider(t, nil)
+	lm := &googleLanguageModel{provider: p, modelID: ModelGemini35Flash}
+
+	t.Run("confirmed block without candidates", func(t *testing.T) {
+		body := []byte(`{
+			"promptFeedback": {"blockReason": "SAFETY", "blockReasonMessage": "blocked due to safety"},
+			"usageMetadata": {"promptTokenCount": 7, "serviceTier": "priority"}
+		}`)
+		res, _, err := lm.parseGenerateResponse(body, nil, http.Header{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.FinishReason.Unified != "content-filter" || res.FinishReason.Raw != "SAFETY" {
+			t.Errorf("finishReason = %+v, want content-filter/SAFETY", res.FinishReason)
+		}
+		gm := res.ProviderMetadata["google"].(map[string]any)
+		pf := gm["promptFeedback"].(map[string]any)
+		if pf["blockReasonMessage"] != "blocked due to safety" {
+			t.Errorf("promptFeedback = %+v", pf)
+		}
+		if res.Usage.InputTokens.Total == nil || *res.Usage.InputTokens.Total != 7 {
+			t.Errorf("usage = %+v, want input total 7", res.Usage)
+		}
+		if gm["serviceTier"] != "priority" {
+			t.Errorf("serviceTier = %v, want priority", gm["serviceTier"])
+		}
+	})
+
+	t.Run("unspecified block reason not classified as content-filter", func(t *testing.T) {
+		for _, reason := range []string{"", "BLOCK_REASON_UNSPECIFIED", "BLOCKED_REASON_UNSPECIFIED"} {
+			body := []byte(fmt.Sprintf(`{"promptFeedback": {"blockReason": %q}}`, reason))
+			res, _, err := lm.parseGenerateResponse(body, nil, http.Header{"X-Gemini-Service-Tier": []string{"flex"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.FinishReason.Unified == "content-filter" {
+				t.Errorf("reason %q must not map to content-filter", reason)
+			}
+			gm := res.ProviderMetadata["google"].(map[string]any)
+			if gm["serviceTier"] != "flex" {
+				t.Errorf("expected header fallback serviceTier=flex, got %v", gm["serviceTier"])
+			}
+		}
+	})
+}
+
+func TestWave3A_JSONResponseToolSynthesisAndNoneFiltering(t *testing.T) {
+	schema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"answer": map[string]any{"const": "yes"}},
+	}
+	var captured map[string]any
+	p := newTestProvider(t, captureRequest(t, func(body []byte) (int, []byte) {
+		captured = decodeBody(t, body)
+		return 200, []byte(`{
+			"candidates": [{
+				"content": {"role": "model", "parts": [
+					{"text": "preamble"},
+					{"functionCall": {"name": "json", "args": {"answer": "yes"}}}
+				]},
+				"finishReason": "STOP"
+			}]
+		}`)
+	}))
+	lm := &googleLanguageModel{provider: p, modelID: "gemini-2.5-flash"}
+	res, err := lm.DoGenerate(context.Background(), GenerateOptions{
+		ResponseFormat: &ResponseFormat{Type: "json", Schema: schema},
+		Tools: []Tool{
+			{Type: "function", Name: "lookup", InputSchema: map[string]any{"type": "object"}},
+			{Type: "google.google_search", ID: "google.google_search"},
+		},
+		ToolChoice: &ToolChoice{Type: "none"},
+		Messages:   []Message{UserMessage{Content: []UserContent{TextContent{Text: "go"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasGC := captured["generationConfig"]; hasGC {
+		t.Errorf("expected no responseMimeType/responseJsonSchema when falling back to json tool, got %+v", captured["generationConfig"])
+	}
+	rawTools := captured["tools"].([]any)
+	for _, rt := range rawTools {
+		if m, ok := rt.(map[string]any); ok {
+			if _, hasGS := m["googleSearch"]; hasGS {
+				t.Errorf("provider tool googleSearch should be omitted when toolChoice was none")
+			}
+		}
+	}
+	if len(res.Content) != 1 {
+		t.Fatalf("expected unwrapped single text content, got %+v", res.Content)
+	}
+	tc, ok := res.Content[0].(TextContent)
+	if !ok || tc.Text != `{"answer": "yes"}` {
+		t.Errorf("content[0] = %+v, want TextContent {\"answer\": \"yes\"}", res.Content[0])
+	}
+}
+
+func TestWave3A_LongDecodeContinuationLoop(t *testing.T) {
+	calls := 0
+	var secondBody map[string]any
+	p := newTestProvider(t, captureRequest(t, func(body []byte) (int, []byte) {
+		calls++
+		if calls == 1 {
+			return 200, []byte(`{
+				"candidates": [{
+					"content": {"role": "model", "parts": [{"text": "part1 "}]},
+					"finishReason": "CONTINUATION",
+					"continuationToken": "tok-1"
+				}],
+				"usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 20, "totalTokenCount": 30}
+			}`)
+		}
+		secondBody = decodeBody(t, body)
+		return 200, []byte(`{
+			"candidates": [{
+				"content": {"role": "model", "parts": [{"text": "part2"}]},
+				"finishReason": "STOP"
+			}],
+			"usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 15, "totalTokenCount": 45}
+		}`)
+	}))
+	lm := &googleLanguageModel{provider: p, modelID: ModelGemini4Argon}
+	res, err := lm.DoGenerate(context.Background(), GenerateOptions{
+		ProviderOptions: ProviderOptions{
+			"google": map[string]any{"cacheControl": map[string]any{"mode": "OFF"}},
+		},
+		Messages: []Message{UserMessage{Content: []UserContent{TextContent{Text: "write long"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
+	}
+	if secondBody["continuationToken"] != "tok-1" {
+		t.Errorf("second request continuationToken = %v, want tok-1", secondBody["continuationToken"])
+	}
+	if cc, _ := secondBody["cacheControl"].(map[string]any); cc["mode"] != "OFF" {
+		t.Errorf("cacheControl = %+v, want {mode: OFF}", secondBody["cacheControl"])
+	}
+	if len(res.Content) != 2 {
+		t.Fatalf("content len = %d, want 2", len(res.Content))
+	}
+	if res.Content[0].(TextContent).Text != "part1 " || res.Content[1].(TextContent).Text != "part2" {
+		t.Errorf("unexpected combined content: %+v", res.Content)
+	}
+	if res.Usage.InputTokens.Total == nil || *res.Usage.InputTokens.Total != 40 {
+		t.Errorf("summed input total = %+v, want 40", res.Usage.InputTokens.Total)
+	}
+	if res.Usage.OutputTokens.Total == nil || *res.Usage.OutputTokens.Total != 35 {
+		t.Errorf("summed output total = %+v, want 35", res.Usage.OutputTokens.Total)
+	}
+	gm := res.ProviderMetadata["google"].(map[string]any)
+	if gm["initialPromptTokenCount"] != 10 {
+		t.Errorf("initialPromptTokenCount = %v, want 10", gm["initialPromptTokenCount"])
+	}
+}
+
+func TestWave3A_GroundingChunksCustomMetadataAndToolResponse(t *testing.T) {
+	p := newTestProvider(t, nil)
+	lm := &googleLanguageModel{provider: p, modelID: ModelGemini35Flash}
+	body := []byte(`{
+		"candidates": [{
+			"content": {"role": "model", "parts": [
+				{"toolResponse": {"toolType": "google_search", "id": "srv-9", "response": {"ok": true}}},
+				{"functionCall": {"name": "lookup", "args": {}}}
+			]},
+			"groundingMetadata": {
+				"groundingChunks": [{
+					"retrievedContext": {
+						"title": "Policy",
+						"fileSearchStore": "fileSearchStores/s1",
+						"customMetadata": [{"key": "dept", "stringValue": "eng"}]
+					}
+				}]
+			},
+			"finishReason": "STOP"
+		}]
+	}`)
+	res, _, err := lm.parseGenerateResponse(body, nil, http.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Content) != 2 {
+		t.Fatalf("content len = %d, want 2", len(res.Content))
+	}
+	tr, ok := res.Content[0].(ToolResultContent)
+	if !ok || tr.ToolCallID != "srv-9" {
+		t.Errorf("content[0] = %+v, want ToolResultContent srv-9", res.Content[0])
+	}
+	tc, ok := res.Content[1].(ToolCallContent)
+	if !ok || tc.ToolCallID == "" {
+		t.Errorf("content[1] = %+v, want generated ToolCallID", res.Content[1])
+	}
+	gm := res.ProviderMetadata["google"].(map[string]any)
+	gMeta := gm["groundingMetadata"].(map[string]any)
+	chunks := gMeta["groundingChunks"].([]map[string]any)
+	rc := chunks[0]["retrievedContext"].(map[string]any)
+	if rc["fileSearchStore"] != "fileSearchStores/s1" || len(rc["customMetadata"].([]map[string]any)) != 1 {
+		t.Errorf("retrievedContext = %+v", rc)
+	}
+	sources := gm["sources"].([]map[string]any)
+	if len(sources) != 1 || sources[0]["type"] != "document" {
+		t.Errorf("sources = %+v, want 1 document source", sources)
+	}
+}
+
+func TestWave3A_PartToMapMetadataAndImageConfig(t *testing.T) {
+	p := newTestProvider(t, nil)
+	lm := &googleLanguageModel{provider: p, modelID: ModelGeminiNanoBanana3}
+	opts := GenerateOptions{
+		ProviderOptions: ProviderOptions{
+			"google": map[string]any{
+				"imageConfig": map[string]any{"aspectRatio": "16:9", "imageSize": "8K", "background": "TRANSPARENT", "task": "UPSCALE"},
+			},
+		},
+		Messages: []Message{UserMessage{Content: []UserContent{TextContent{Text: "x"}}}},
+	}
+	args, _ := lm.getArgs(opts)
+	body, _, _, err := lm.buildChatRequest(args, opts, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ic := body["generationConfig"].(map[string]any)["imageConfig"].(map[string]any)
+	if ic["background"] != "TRANSPARENT" || ic["task"] != "UPSCALE" || ic["imageSize"] != "8K" {
+		t.Errorf("imageConfig = %+v", ic)
+	}
+
+	m := partToMap(internal.APIPart{
+		Text:                "f",
+		VideoMetadata:       map[string]any{"fps": 2},
+		MediaResolution:     map[string]any{"level": "MEDIA_RESOLUTION_LOW"},
+		MediaProcessing:     "AUTO",
+		DocumentMetadata:    map[string]any{"startPage": 1},
+		SpreadsheetMetadata: map[string]any{"sheetIndex": 1},
+		AudioMetadata:       map[string]any{"startOffset": "0s"},
+		ImageMetadata:       map[string]any{"referenceType": "MASK"},
+		SpeechMetadata:      map[string]any{"style": "warm"},
+	})
+	for _, k := range []string{"videoMetadata", "mediaResolution", "mediaProcessing", "documentMetadata", "spreadsheetMetadata", "audioMetadata", "imageMetadata", "speechMetadata"} {
+		if _, ok := m[k]; !ok {
+			t.Errorf("partToMap missing %s", k)
+		}
+	}
+}
+
+func TestChat_ContinuationLoopAndMetadataAndToolChoiceNone(t *testing.T) {
+	t.Run("rejects repeated continuationToken", func(t *testing.T) {
+		p := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"CONTINUATION","continuationToken":"loop-tok"}]}`))
+		}))
+		_, err := p.LanguageModel(ModelGemini4Hydrogen).DoGenerate(t.Context(), GenerateOptions{
+			Messages: []Message{UserMessage{Content: []UserContent{TextContent{Text: "go"}}}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "repeated continuationToken") {
+			t.Fatalf("expected repeated continuationToken error, got %v", err)
+		}
+	})
+
+	t.Run("preserves earlier hop warnings and grounding metadata", func(t *testing.T) {
+		call := 0
+		p := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			call++
+			w.WriteHeader(http.StatusOK)
+			if call == 1 {
+				_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"A"},{"futurePart":{}}]},"finishReason":"CONTINUATION","continuationToken":"tok-2","groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://a.example","title":"A"}}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"B"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"totalTokenCount":10}}`))
+		}))
+		res, err := p.LanguageModel(ModelGemini4Hydrogen).DoGenerate(t.Context(), GenerateOptions{
+			Messages: []Message{UserMessage{Content: []UserContent{TextContent{Text: "go"}}}},
+		})
+		if err != nil {
+			t.Fatalf("DoGenerate: %v", err)
+		}
+		gm := res.ProviderMetadata["google"].(map[string]any)
+		if _, ok := gm["groundingMetadata"]; !ok {
+			t.Errorf("expected groundingMetadata from hop 1 to be preserved: %#v", gm)
+		}
+		if _, ok := gm["unknownParts"]; !ok {
+			t.Errorf("expected unknownParts from hop 1 to be preserved: %#v", gm)
+		}
+		hasUnknownWarn := false
+		for _, w := range res.Warnings {
+			if w.Feature == "unknown-part" {
+				hasUnknownWarn = true
+			}
+		}
+		if !hasUnknownWarn {
+			t.Errorf("expected unknown-part warning from hop 1 to be preserved: %+v", res.Warnings)
+		}
+	})
+
+	t.Run("toolChoice none filters google.* provider tools with empty Type", func(t *testing.T) {
+		var captured map[string]any
+		p := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&captured)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{}"}]},"finishReason":"STOP"}]}`))
+		}))
+		_, err := p.LanguageModel("gemini-2.5-flash").DoGenerate(t.Context(), GenerateOptions{
+			Messages:       []Message{UserMessage{Content: []UserContent{TextContent{Text: "go"}}}},
+			ToolChoice:     &ToolChoice{Type: "none"},
+			ResponseFormat: &ResponseFormat{Type: "json", Schema: map[string]any{"type": "object"}},
+			Tools:          []Tool{{ID: "google.google_search", Name: "google_search"}},
+		})
+		if err != nil {
+			t.Fatalf("DoGenerate: %v", err)
+		}
+		if _, hasTools := captured["tools"]; hasTools {
+			t.Errorf("expected google.* provider tool to be omitted on toolChoice none, got %#v", captured["tools"])
+		}
+		if _, hasTC := captured["toolConfig"]; hasTC {
+			t.Errorf("expected toolConfig not to be rewritten to forced json tool, got %#v", captured["toolConfig"])
+		}
+	})
 }

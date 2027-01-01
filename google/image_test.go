@@ -1,12 +1,12 @@
 package google
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -37,19 +37,11 @@ const geminiImageResponseBody = `{
   }
 }`
 
-// imagenResponseBody is a fake :predict response for Imagen.
-const imagenResponseBody = `{
-  "predictions": [
-    { "bytesBase64Encoded": "AAA" },
-    { "bytesBase64Encoded": "BBB" }
-  ]
-}`
-
 // ---- Gemini image path tests ----
 
 // TestImage_GeminiPath_DelegatesToLanguageModel verifies the Gemini image
 // path: DoGenerate posts to the :generateContent endpoint with
-// responseModalities: ["IMAGE"] in the body and the right model path.
+// responseModalities: ["IMAGE"], merged imageConfig, and finishReason metadata.
 func TestImage_GeminiPath_DelegatesToLanguageModel(t *testing.T) {
 	f := &recordingFetcher{responses: []*http.Response{testResponse(200, geminiImageResponseBody)}}
 	p := CreateGoogle(ProviderSettings{
@@ -66,12 +58,14 @@ func TestImage_GeminiPath_DelegatesToLanguageModel(t *testing.T) {
 		t.Fatalf("ModelID() = %q", im.ModelID())
 	}
 
-	result, err := im.DoGenerate(context.Background(), ImageGenerateOptions{
+	result, err := im.DoGenerate(t.Context(), ImageGenerateOptions{
 		Prompt:      "draw a cat",
 		AspectRatio: "1:1",
 		Headers:     http.Header{"X-Call": []string{"yes"}},
 		ProviderOptions: ProviderOptions{
-			"google": map[string]any{"personGeneration": "dont_allow"},
+			"google": map[string]any{
+				"responseModalities": []string{"TEXT"},
+			},
 		},
 	})
 	if err != nil {
@@ -94,7 +88,6 @@ func TestImage_GeminiPath_DelegatesToLanguageModel(t *testing.T) {
 		t.Fatalf("x-goog-api-key = %q", got)
 	}
 
-	// Inspect the request body.
 	var body map[string]any
 	if err := json.Unmarshal(result.Request.Body, &body); err != nil {
 		t.Fatal(err)
@@ -115,20 +108,15 @@ func TestImage_GeminiPath_DelegatesToLanguageModel(t *testing.T) {
 		t.Fatalf("imageConfig.aspectRatio = %v", ic["aspectRatio"])
 	}
 
-	// passthrough google.personGeneration must NOT be in the body (it was
-	// stripped by the image-model recognized-keys filter).
-	if p, ok := body["personGeneration"]; ok {
-		t.Fatalf("body.personGeneration = %v (should be stripped)", p)
-	}
-
-	// Response images.
 	if len(result.Images) != 1 || result.Images[0] != "BASE64-OF-IMAGE" {
 		t.Fatalf("Images = %v", result.Images)
 	}
-	// Provider metadata: google.images length 1.
 	gm, ok := result.ProviderMetadata["google"].(map[string]any)
 	if !ok {
 		t.Fatalf("ProviderMetadata.google = %T", result.ProviderMetadata["google"])
+	}
+	if gm["finishReason"] != "STOP" {
+		t.Fatalf("ProviderMetadata.google.finishReason = %v, want STOP", gm["finishReason"])
 	}
 	imagesMeta, ok := gm["images"].([]map[string]any)
 	if !ok || len(imagesMeta) != 1 {
@@ -137,7 +125,6 @@ func TestImage_GeminiPath_DelegatesToLanguageModel(t *testing.T) {
 	if imagesMeta[0]["mimeType"] != "image/png" {
 		t.Fatalf("ProviderMetadata.google.images[0].mimeType = %v", imagesMeta[0]["mimeType"])
 	}
-	// Usage from the language model must be propagated.
 	if result.Response.Headers.Get("x-request-id") != "resp-id" {
 		t.Fatalf("Response.Headers x-request-id = %q", result.Response.Headers.Get("x-request-id"))
 	}
@@ -152,15 +139,15 @@ func TestImage_GeminiPath_RejectsMask(t *testing.T) {
 		Fetch:   f,
 		Retry:   &RetryOptions{MaxRetries: 0},
 	})
-	_, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(context.Background(), ImageGenerateOptions{
+	_, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(t.Context(), ImageGenerateOptions{
 		Prompt: "edit",
 		Mask:   &ImageFile{Type: "data", Data: []byte{0xff}, MediaType: "image/png"},
 	})
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	var uf UnsupportedFunctionalityError
-	if !errors.As(err, &uf) {
+	uf, ok := errors.AsType[UnsupportedFunctionalityError](err)
+	if !ok {
 		t.Fatalf("err = %T (%v), want UnsupportedFunctionalityError", err, err)
 	}
 	if !strings.Contains(uf.Error(), "mask") {
@@ -171,26 +158,259 @@ func TestImage_GeminiPath_RejectsMask(t *testing.T) {
 	}
 }
 
-// TestImage_GeminiPath_RejectsNGreaterThanOne asserts N > 1 is rejected.
-func TestImage_GeminiPath_RejectsNGreaterThanOne(t *testing.T) {
-	f := &recordingFetcher{}
+// TestImage_GeminiPath_AcceptsNGreaterThanOne verifies e369c4de removed the
+// manual N > 1 rejection while advertising MaxImagesPerCall() == 1.
+func TestImage_GeminiPath_AcceptsNGreaterThanOne(t *testing.T) {
+	f := &recordingFetcher{responses: []*http.Response{testResponse(200, geminiImageResponseBody)}}
 	p := CreateGoogle(ProviderSettings{
 		BaseURL: "https://example.test/v1beta",
 		APIKey:  "secret",
 		Fetch:   f,
 		Retry:   &RetryOptions{MaxRetries: 0},
 	})
-	_, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(context.Background(), ImageGenerateOptions{
+	result, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(t.Context(), ImageGenerateOptions{
 		Prompt: "many",
 		N:      2,
 	})
-	if err == nil {
-		t.Fatal("expected error, got nil")
+	if err != nil {
+		t.Fatalf("DoGenerate error = %v, want nil", err)
 	}
-	var uf UnsupportedFunctionalityError
-	if !errors.As(err, &uf) {
-		t.Fatalf("err = %T (%v), want UnsupportedFunctionalityError", err, err)
+	if len(result.Images) != 1 {
+		t.Fatalf("Images = %v, want 1 image", result.Images)
 	}
+	if len(f.requests) != 1 {
+		t.Fatalf("requests = %d, want 1", len(f.requests))
+	}
+}
+
+// TestImage_GeminiPath_RejectsNonGeminiModels verifies f607a129 rejects any
+// model ID that does not start with "gemini-" before making a request.
+func TestImage_GeminiPath_RejectsNonGeminiModels(t *testing.T) {
+	cases := []string{
+		"imagen-4.0-generate-001",
+		"legacy-image-model",
+		"gemini2-flash-image",
+		"my-gemini-2.5-flash-image",
+		"nano-banana",
+		"nano-banana-pro-preview",
+	}
+	for _, modelID := range cases {
+		t.Run(modelID, func(t *testing.T) {
+			f := &recordingFetcher{}
+			p := CreateGoogle(ProviderSettings{
+				BaseURL: "https://example.test/v1beta",
+				APIKey:  "secret",
+				Fetch:   f,
+				Retry:   &RetryOptions{MaxRetries: 0},
+			})
+			_, err := p.ImageModel(modelID).DoGenerate(t.Context(), ImageGenerateOptions{
+				Prompt: "draw",
+			})
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			uf, ok := errors.AsType[UnsupportedFunctionalityError](err)
+			if !ok {
+				t.Fatalf("err = %T (%v), want UnsupportedFunctionalityError", err, err)
+			}
+			if !strings.Contains(uf.Error(), "`gemini-`") {
+				t.Errorf("err = %q, want mention of `gemini-`", uf.Error())
+			}
+			if len(f.requests) != 0 {
+				t.Fatalf("requests = %d, want 0", len(f.requests))
+			}
+		})
+	}
+}
+
+// TestImage_GeminiPath_MergesImageConfigAndAspectRatioPrecedence verifies
+// f607a129 merges providerOptions.google.imageConfig with top-level aspectRatio
+// where top-level aspectRatio takes precedence.
+func TestImage_GeminiPath_MergesImageConfigAndAspectRatioPrecedence(t *testing.T) {
+	t.Run("preserves user imageConfig over wire", func(t *testing.T) {
+		f := &recordingFetcher{responses: []*http.Response{testResponse(200, geminiImageResponseBody)}}
+		p := CreateGoogle(ProviderSettings{
+			BaseURL: "https://example.test/v1beta",
+			APIKey:  "secret",
+			Fetch:   f,
+			Retry:   &RetryOptions{MaxRetries: 0},
+		})
+		_, err := p.ImageModel("gemini-nano-banana-3").DoGenerate(t.Context(), ImageGenerateOptions{
+			Prompt: "upscale this",
+			ProviderOptions: ProviderOptions{
+				"google": map[string]any{
+					"imageConfig": map[string]any{
+						"aspectRatio": "16:9",
+						"imageSize":   "8K",
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("DoGenerate error = %v", err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(readRequestBody(f.requests[0]), &body); err != nil {
+			t.Fatal(err)
+		}
+		ic := body["generationConfig"].(map[string]any)["imageConfig"].(map[string]any)
+		if ic["aspectRatio"] != "16:9" {
+			t.Errorf("aspectRatio = %v, want 16:9", ic["aspectRatio"])
+		}
+		if ic["imageSize"] != "8K" {
+			t.Errorf("imageSize = %v, want 8K", ic["imageSize"])
+		}
+	})
+
+	t.Run("top-level aspectRatio overrides imageConfig.aspectRatio", func(t *testing.T) {
+		f := &recordingFetcher{responses: []*http.Response{testResponse(200, geminiImageResponseBody)}}
+		p := CreateGoogle(ProviderSettings{
+			BaseURL: "https://example.test/v1beta",
+			APIKey:  "secret",
+			Fetch:   f,
+			Retry:   &RetryOptions{MaxRetries: 0},
+		})
+		_, err := p.ImageModel("gemini-nano-banana-3").DoGenerate(t.Context(), ImageGenerateOptions{
+			Prompt:      "wide landscape",
+			AspectRatio: "21:9",
+			ProviderOptions: ProviderOptions{
+				"google": map[string]any{
+					"imageConfig": map[string]any{
+						"aspectRatio": "16:9",
+						"imageSize":   "8K",
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("DoGenerate error = %v", err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(readRequestBody(f.requests[0]), &body); err != nil {
+			t.Fatal(err)
+		}
+		ic := body["generationConfig"].(map[string]any)["imageConfig"].(map[string]any)
+		if ic["aspectRatio"] != "21:9" {
+			t.Errorf("aspectRatio = %v, want 21:9", ic["aspectRatio"])
+		}
+		if ic["imageSize"] != "8K" {
+			t.Errorf("imageSize = %v, want 8K", ic["imageSize"])
+		}
+	})
+
+	t.Run("forwards background task and 8K into delegated language model options", func(t *testing.T) {
+		userIC := map[string]any{
+			"aspectRatio": "16:9",
+			"imageSize":   "8K",
+			"background":  "TRANSPARENT",
+			"task":        "UPSCALE",
+		}
+		rawOpts := ProviderOptions{
+			"google": map[string]any{
+				"responseModalities": []string{"TEXT"},
+				"googleSearch":       map[string]any{},
+				"imageConfig":        userIC,
+			},
+		}
+		lmOpts, _, err := buildImageGenerateOptions(ImageGenerateOptions{
+			Prompt:      "sprite sheet",
+			AspectRatio: "1:1",
+		}, rawOpts, false)
+		if err != nil {
+			t.Fatalf("buildImageGenerateOptions error = %v", err)
+		}
+		g := lmOpts.ProviderOptions["google"]
+		if _, ok := g["googleSearch"]; ok {
+			t.Errorf("googleSearch should be stripped from delegated google options: %v", g)
+		}
+		wantIC := map[string]any{
+			"aspectRatio": "1:1",
+			"imageSize":   "8K",
+			"background":  "TRANSPARENT",
+			"task":        "UPSCALE",
+		}
+		if !reflect.DeepEqual(g["imageConfig"], wantIC) {
+			t.Errorf("imageConfig = %#v, want %#v", g["imageConfig"], wantIC)
+		}
+		if userIC["aspectRatio"] != "16:9" {
+			t.Errorf("caller imageConfig was mutated: %#v", userIC)
+		}
+	})
+}
+
+// TestImage_GeminiPath_FinishReasonMetadata verifies 8dbe0be2 copies the raw
+// candidate finishReason (or nil when empty) into providerMetadata.google.finishReason.
+func TestImage_GeminiPath_FinishReasonMetadata(t *testing.T) {
+	t.Run("exposes IMAGE_SAFETY finish reason", func(t *testing.T) {
+		body := `{
+		  "candidates": [
+		    {
+		      "content": { "role": "model", "parts": [] },
+		      "finishReason": "IMAGE_SAFETY"
+		    }
+		  ]
+		}`
+		f := &recordingFetcher{responses: []*http.Response{testResponse(200, body)}}
+		p := CreateGoogle(ProviderSettings{
+			BaseURL: "https://example.test/v1beta",
+			APIKey:  "secret",
+			Fetch:   f,
+			Retry:   &RetryOptions{MaxRetries: 0},
+		})
+		result, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(t.Context(), ImageGenerateOptions{
+			Prompt: "blocked prompt",
+		})
+		if err != nil {
+			t.Fatalf("DoGenerate error = %v", err)
+		}
+		gm, ok := result.ProviderMetadata["google"].(map[string]any)
+		if !ok {
+			t.Fatalf("ProviderMetadata.google = %T", result.ProviderMetadata["google"])
+		}
+		if gm["finishReason"] != "IMAGE_SAFETY" {
+			t.Errorf("finishReason = %v, want IMAGE_SAFETY", gm["finishReason"])
+		}
+		imagesMeta, ok := gm["images"].([]map[string]any)
+		if !ok || len(imagesMeta) != 0 {
+			t.Errorf("images = %#v, want empty slice", gm["images"])
+		}
+	})
+
+	t.Run("sets finishReason to nil when raw finish reason is absent", func(t *testing.T) {
+		body := `{
+		  "candidates": [
+		    {
+		      "content": {
+		        "role": "model",
+		        "parts": [
+		          { "inlineData": { "mimeType": "image/png", "data": "PNG" } }
+		        ]
+		      }
+		    }
+		  ]
+		}`
+		f := &recordingFetcher{responses: []*http.Response{testResponse(200, body)}}
+		p := CreateGoogle(ProviderSettings{
+			BaseURL: "https://example.test/v1beta",
+			APIKey:  "secret",
+			Fetch:   f,
+			Retry:   &RetryOptions{MaxRetries: 0},
+		})
+		result, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(t.Context(), ImageGenerateOptions{
+			Prompt: "draw",
+		})
+		if err != nil {
+			t.Fatalf("DoGenerate error = %v", err)
+		}
+		gm := result.ProviderMetadata["google"].(map[string]any)
+		val, exists := gm["finishReason"]
+		if !exists {
+			t.Fatal("finishReason key missing from ProviderMetadata.google")
+		}
+		if val != nil {
+			t.Errorf("finishReason = %v, want nil", val)
+		}
+	})
 }
 
 // TestImage_GeminiPath_WarnsOnSize asserts Size produces an unsupported warning.
@@ -202,7 +422,7 @@ func TestImage_GeminiPath_WarnsOnSize(t *testing.T) {
 		Fetch:   f,
 		Retry:   &RetryOptions{MaxRetries: 0},
 	})
-	result, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(context.Background(), ImageGenerateOptions{
+	result, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(t.Context(), ImageGenerateOptions{
 		Prompt: "draw",
 		Size:   "1024x1024",
 	})
@@ -225,7 +445,7 @@ func TestImage_GeminiPath_GoogleSearchToolAdded(t *testing.T) {
 		Fetch:   f,
 		Retry:   &RetryOptions{MaxRetries: 0},
 	})
-	_, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(context.Background(), ImageGenerateOptions{
+	_, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(t.Context(), ImageGenerateOptions{
 		Prompt: "draw a cat",
 		ProviderOptions: ProviderOptions{
 			"google": map[string]any{
@@ -238,9 +458,6 @@ func TestImage_GeminiPath_GoogleSearchToolAdded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DoGenerate error = %v", err)
 	}
-	// The tools[] entry is added by the language model via prepareTools; we
-	// just need to confirm the request body contains a tool entry whose
-	// key is googleSearch. Re-read the recorded body bytes directly.
 	bodyBytes := readRequestBody(f.requests[0])
 	var body map[string]any
 	if err := json.Unmarshal(bodyBytes, &body); err != nil {
@@ -260,7 +477,7 @@ func TestImage_GeminiPath_GoogleSearchToolAdded(t *testing.T) {
 }
 
 // TestImage_GeminiPath_ImageFileInputs verifies the user prompt contains
-// image file parts (URL with mediaType "image/*", data with base64 inline).
+// image file parts (URL with fileData, data/base64 with inlineData).
 func TestImage_GeminiPath_ImageFileInputs(t *testing.T) {
 	f := &recordingFetcher{responses: []*http.Response{testResponse(200, geminiImageResponseBody)}}
 	p := CreateGoogle(ProviderSettings{
@@ -271,7 +488,7 @@ func TestImage_GeminiPath_ImageFileInputs(t *testing.T) {
 	})
 	payload := []byte("png-bytes")
 	b64 := base64.StdEncoding.EncodeToString(payload)
-	_, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(context.Background(), ImageGenerateOptions{
+	_, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(t.Context(), ImageGenerateOptions{
 		Prompt: "edit",
 		Files: []ImageFile{
 			{Type: "url", URL: "https://cdn.test/source.png", MediaType: "image/png"},
@@ -292,14 +509,12 @@ func TestImage_GeminiPath_ImageFileInputs(t *testing.T) {
 		t.Fatalf("body.contents = %v", body["contents"])
 	}
 	parts := contents[0].(map[string]any)["parts"].([]any)
-	// 1 text + 3 image parts.
 	if len(parts) != 4 {
 		t.Fatalf("parts = %d, want 4: %v", len(parts), parts)
 	}
 	if parts[0].(map[string]any)["text"] != "edit" {
 		t.Errorf("parts[0].text = %v", parts[0])
 	}
-	// URL file -> fileData.
 	urlPart := parts[1].(map[string]any)
 	fd, ok := urlPart["fileData"].(map[string]any)
 	if !ok {
@@ -311,7 +526,6 @@ func TestImage_GeminiPath_ImageFileInputs(t *testing.T) {
 	if fd["mimeType"] != "image/png" {
 		t.Errorf("mimeType = %v", fd["mimeType"])
 	}
-	// data file -> inlineData with base64 of the bytes.
 	dataPart := parts[2].(map[string]any)
 	id, ok := dataPart["inlineData"].(map[string]any)
 	if !ok {
@@ -350,7 +564,7 @@ func TestImage_GeminiPath_SkipsNonImageParts(t *testing.T) {
 		Fetch:   f,
 		Retry:   &RetryOptions{MaxRetries: 0},
 	})
-	result, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(context.Background(), ImageGenerateOptions{
+	result, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(t.Context(), ImageGenerateOptions{
 		Prompt: "draw",
 	})
 	if err != nil {
@@ -361,202 +575,9 @@ func TestImage_GeminiPath_SkipsNonImageParts(t *testing.T) {
 	}
 }
 
-// ---- Imagen path tests ----
+// ---- Dispatch / capabilities / MaxImagesPerCall tests ----
 
-// TestImage_ImagenPath_PredictEndpoint verifies the Imagen path: DoGenerate
-// posts to :predict with the instances/parameters body shape.
-func TestImage_ImagenPath_PredictEndpoint(t *testing.T) {
-	f := &recordingFetcher{responses: []*http.Response{testResponse(200, imagenResponseBody)}}
-	p := CreateGoogle(ProviderSettings{
-		BaseURL: "https://example.test/v1beta",
-		APIKey:  "secret",
-		Fetch:   f,
-		Retry:   &RetryOptions{MaxRetries: 0},
-	})
-	result, err := p.ImageModel("imagen-4.0-generate-001").DoGenerate(context.Background(), ImageGenerateOptions{
-		Prompt:      "draw a dog",
-		N:           2,
-		AspectRatio: "16:9",
-		Headers:     http.Header{"X-Call": []string{"yes"}},
-		ProviderOptions: ProviderOptions{
-			"google": map[string]any{
-				"personGeneration": "dont_allow",
-				"addWatermark":     true,
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("DoGenerate error = %v", err)
-	}
-	if len(f.requests) != 1 {
-		t.Fatalf("requests = %d", len(f.requests))
-	}
-	req := f.requests[0]
-	if req.Method != http.MethodPost {
-		t.Fatalf("method = %q", req.Method)
-	}
-	if req.URL.Path != "/v1beta/models/imagen-4.0-generate-001:predict" {
-		t.Fatalf("path = %q", req.URL.Path)
-	}
-	if got := req.Header.Get("X-Call"); got != "yes" {
-		t.Fatalf("X-Call = %q", got)
-	}
-
-	var body map[string]any
-	if err := json.Unmarshal(result.Request.Body, &body); err != nil {
-		t.Fatal(err)
-	}
-	instances, ok := body["instances"].([]any)
-	if !ok || len(instances) != 1 {
-		t.Fatalf("body.instances = %v", body["instances"])
-	}
-	inst := instances[0].(map[string]any)
-	if inst["prompt"] != "draw a dog" {
-		t.Errorf("instances[0].prompt = %v", inst["prompt"])
-	}
-	params, ok := body["parameters"].(map[string]any)
-	if !ok {
-		t.Fatalf("body.parameters = %T (%v)", body["parameters"], body["parameters"])
-	}
-	if params["sampleCount"].(float64) != 2 {
-		t.Errorf("sampleCount = %v", params["sampleCount"])
-	}
-	if params["aspectRatio"] != "16:9" {
-		t.Errorf("aspectRatio = %v", params["aspectRatio"])
-	}
-	if params["personGeneration"] != "dont_allow" {
-		t.Errorf("personGeneration = %v", params["personGeneration"])
-	}
-	if params["addWatermark"] != true {
-		t.Errorf("addWatermark = %v", params["addWatermark"])
-	}
-
-	if len(result.Images) != 2 || result.Images[0] != "AAA" || result.Images[1] != "BBB" {
-		t.Fatalf("Images = %v", result.Images)
-	}
-	gm, ok := result.ProviderMetadata["google"].(map[string]any)
-	if !ok {
-		t.Fatalf("ProviderMetadata.google = %T", result.ProviderMetadata["google"])
-	}
-	imagesMeta, ok := gm["images"].([]map[string]any)
-	if !ok || len(imagesMeta) != 2 {
-		t.Fatalf("ProviderMetadata.google.images = %v", gm["images"])
-	}
-}
-
-// TestImage_ImagenPath_RejectsFiles asserts Files is rejected for Imagen.
-func TestImage_ImagenPath_RejectsFiles(t *testing.T) {
-	f := &recordingFetcher{}
-	p := CreateGoogle(ProviderSettings{
-		BaseURL: "https://example.test/v1beta",
-		APIKey:  "secret",
-		Fetch:   f,
-		Retry:   &RetryOptions{MaxRetries: 0},
-	})
-	_, err := p.ImageModel("imagen-4.0-generate-001").DoGenerate(context.Background(), ImageGenerateOptions{
-		Prompt: "edit",
-		Files:  []ImageFile{{Type: "url", URL: "https://cdn.test/img.png"}},
-	})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	var uf UnsupportedFunctionalityError
-	if !errors.As(err, &uf) {
-		t.Fatalf("err = %T (%v), want UnsupportedFunctionalityError", err, err)
-	}
-	if !strings.Contains(uf.Error(), "files") && !strings.Contains(uf.Error(), "editing") {
-		t.Errorf("err message = %q", uf.Error())
-	}
-}
-
-// TestImage_ImagenPath_RejectsMask asserts Mask is rejected for Imagen.
-func TestImage_ImagenPath_RejectsMask(t *testing.T) {
-	f := &recordingFetcher{}
-	p := CreateGoogle(ProviderSettings{
-		BaseURL: "https://example.test/v1beta",
-		APIKey:  "secret",
-		Fetch:   f,
-		Retry:   &RetryOptions{MaxRetries: 0},
-	})
-	_, err := p.ImageModel("imagen-4.0-generate-001").DoGenerate(context.Background(), ImageGenerateOptions{
-		Prompt: "edit",
-		Mask:   &ImageFile{Type: "data", Data: []byte{0xff}, MediaType: "image/png"},
-	})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	var uf UnsupportedFunctionalityError
-	if !errors.As(err, &uf) {
-		t.Fatalf("err = %T (%v), want UnsupportedFunctionalityError", err, err)
-	}
-}
-
-// TestImage_ImagenPath_WarnsOnSizeAndSeed asserts size and seed both produce
-// unsupported warnings.
-func TestImage_ImagenPath_WarnsOnSizeAndSeed(t *testing.T) {
-	f := &recordingFetcher{responses: []*http.Response{testResponse(200, imagenResponseBody)}}
-	p := CreateGoogle(ProviderSettings{
-		BaseURL: "https://example.test/v1beta",
-		APIKey:  "secret",
-		Fetch:   f,
-		Retry:   &RetryOptions{MaxRetries: 0},
-	})
-	seed := 7
-	result, err := p.ImageModel("imagen-4.0-generate-001").DoGenerate(context.Background(), ImageGenerateOptions{
-		Prompt: "draw",
-		Size:   "1024x1024",
-		Seed:   &seed,
-	})
-	if err != nil {
-		t.Fatalf("DoGenerate error = %v", err)
-	}
-	if !hasWarning(result.Warnings, "unsupported", "size") {
-		t.Errorf("missing size warning: %v", result.Warnings)
-	}
-	if !hasWarning(result.Warnings, "unsupported", "seed") {
-		t.Errorf("missing seed warning: %v", result.Warnings)
-	}
-}
-
-// TestImage_ImagenPath_GoogleSearchStrippedAndWarned asserts googleSearch is
-// warned and stripped on the Imagen path.
-func TestImage_ImagenPath_GoogleSearchStrippedAndWarned(t *testing.T) {
-	f := &recordingFetcher{responses: []*http.Response{testResponse(200, imagenResponseBody)}}
-	p := CreateGoogle(ProviderSettings{
-		BaseURL: "https://example.test/v1beta",
-		APIKey:  "secret",
-		Fetch:   f,
-		Retry:   &RetryOptions{MaxRetries: 0},
-	})
-	result, err := p.ImageModel("imagen-4.0-generate-001").DoGenerate(context.Background(), ImageGenerateOptions{
-		Prompt: "draw",
-		ProviderOptions: ProviderOptions{
-			"google": map[string]any{"googleSearch": map[string]any{}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("DoGenerate error = %v", err)
-	}
-	if !hasWarning(result.Warnings, "unsupported", "googleSearch") {
-		t.Fatalf("warnings = %v, want one with Type=unsupported Feature=googleSearch", result.Warnings)
-	}
-	// googleSearch must NOT appear in the parameters object.
-	var body map[string]any
-	if err := json.Unmarshal(result.Request.Body, &body); err != nil {
-		t.Fatal(err)
-	}
-	if raw, ok := body["parameters"]; ok {
-		if params, ok := raw.(map[string]any); ok {
-			if _, ok := params["googleSearch"]; ok {
-				t.Errorf("parameters.googleSearch present (should be stripped): %v", params)
-			}
-		}
-	}
-}
-
-// ---- Dispatch / MaxImagesPerCall tests ----
-
-// TestImage_IsGeminiImageModel covers the predicate that drives dispatch.
+// TestImage_IsGeminiImageModel covers the boundary-aware prefix check.
 func TestImage_IsGeminiImageModel(t *testing.T) {
 	cases := []struct {
 		id   string
@@ -564,13 +585,19 @@ func TestImage_IsGeminiImageModel(t *testing.T) {
 	}{
 		{"gemini-2.5-flash-image", true},
 		{"gemini-2.5-flash-image-preview", true},
-		{"nano-banana-pro-preview", true},
-		{"nano-banana", true},
+		{"gemini-3-pro-image-preview", true},
+		{"gemini-3.1-flash-image-preview", true},
+		{"gemini-nano-banana-2.1", true},
+		{"gemini-nano-banana-3", true},
+		{"gemini-2.5-pro", true},
 		{"imagen-4.0-generate-001", false},
 		{"imagen-4.0-ultra-generate-001", false},
 		{"imagen-4.0-fast-generate-001", false},
-		{"gemini-2.5-pro", false},
-		{"gemini-3-pro-image-preview", true},
+		{"legacy-image-model", false},
+		{"gemini2-flash-image", false},
+		{"my-gemini-2.5-flash-image", false},
+		{"nano-banana", false},
+		{"nano-banana-pro-preview", false},
 	}
 	for _, c := range cases {
 		if got := isGeminiImageModel(c.id); got != c.want {
@@ -579,66 +606,79 @@ func TestImage_IsGeminiImageModel(t *testing.T) {
 	}
 }
 
-// TestImage_MaxImagesPerCall covers the family defaults and the override.
-func TestImage_MaxImagesPerCall(t *testing.T) {
+// TestImage_Capabilities_FileAndMaskInputs verifies file/mask capability
+// advertisement matches upstream googleImageModelsWithFileInputSupport.
+func TestImage_Capabilities_FileAndMaskInputs(t *testing.T) {
 	p := CreateGoogle(ProviderSettings{BaseURL: "https://example.test/v1beta", APIKey: "secret"})
 	cases := []struct {
-		id   string
-		want int
+		id       string
+		wantFile *bool
+		wantMask *bool
 	}{
-		{"gemini-2.5-flash-image", 10},
-		{"nano-banana-pro-preview", 10},
-		{"imagen-4.0-generate-001", 4},
-		{"imagen-4.0-ultra-generate-001", 4},
+		{"gemini-2.5-flash-image", new(true), new(false)},
+		{"gemini-3-pro-image-preview", new(true), new(false)},
+		{"gemini-3.1-flash-image-preview", new(true), new(false)},
+		{"gemini-nano-banana-2.1", new(true), new(false)},
+		{"gemini-nano-banana-3", new(true), new(false)},
+		{"gemini-2.5-pro", nil, nil},
+		{"gemini-3-pro-preview", nil, nil},
+		{"gemini-custom", nil, nil},
+		{"legacy-image-model", nil, nil},
 	}
 	for _, c := range cases {
-		got := p.ImageModel(c.id).MaxImagesPerCall()
-		if got != c.want {
-			t.Errorf("ImageModel(%q).MaxImagesPerCall() = %d, want %d", c.id, got, c.want)
+		im := p.ImageModel(c.id).(*googleImageModel)
+		if got := im.SupportsFileInputs(); !equalBoolPtr(got, c.wantFile) {
+			t.Errorf("%s SupportsFileInputs() = %v, want %v", c.id, got, c.wantFile)
+		}
+		if got := im.SupportsMaskInputs(); !equalBoolPtr(got, c.wantMask) {
+			t.Errorf("%s SupportsMaskInputs() = %v, want %v", c.id, got, c.wantMask)
 		}
 	}
-	// Override.
-	override := 2
-	if got := p.ImageModel("gemini-2.5-flash-image", ImageModelSettings{MaxImagesPerCall: &override}).MaxImagesPerCall(); got != 2 {
-		t.Errorf("override MaxImagesPerCall = %d, want 2", got)
+}
+
+// TestImage_MaxImagesPerCall covers the default (1) and explicit override.
+func TestImage_MaxImagesPerCall(t *testing.T) {
+	p := CreateGoogle(ProviderSettings{BaseURL: "https://example.test/v1beta", APIKey: "secret"})
+	for _, id := range []string{
+		"gemini-2.5-flash-image",
+		"gemini-nano-banana-2.1",
+		"gemini-nano-banana-3",
+	} {
+		if got := p.ImageModel(id).MaxImagesPerCall(); got != 1 {
+			t.Errorf("ImageModel(%q).MaxImagesPerCall() = %d, want 1", id, got)
+		}
+	}
+	override := 5
+	if got := p.ImageModel("gemini-2.5-flash-image", ImageModelSettings{MaxImagesPerCall: &override}).MaxImagesPerCall(); got != 5 {
+		t.Errorf("override MaxImagesPerCall = %d, want 5", got)
 	}
 }
 
-// TestImage_DispatchGemniniToChat tests that a non-streaming Gemini image
-// call flows through the chat path (URL ends with :generateContent).
-func TestImage_DispatchGemniniToChat(t *testing.T) {
-	f := &recordingFetcher{responses: []*http.Response{testResponse(200, geminiImageResponseBody)}}
-	p := CreateGoogle(ProviderSettings{
-		BaseURL: "https://example.test/v1beta",
-		APIKey:  "secret",
-		Fetch:   f,
-		Retry:   &RetryOptions{MaxRetries: 0},
-	})
-	_, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(context.Background(), ImageGenerateOptions{Prompt: "draw"})
-	if err != nil {
-		t.Fatalf("DoGenerate error = %v", err)
-	}
-	if !strings.HasSuffix(f.requests[0].URL.Path, ":generateContent") {
-		t.Errorf("path = %q (want :generateContent suffix)", f.requests[0].URL.Path)
-	}
-}
-
-// TestImage_DispatchImagenToPredict tests that an Imagen call flows through
-// the :predict endpoint.
-func TestImage_DispatchImagenToPredict(t *testing.T) {
-	f := &recordingFetcher{responses: []*http.Response{testResponse(200, imagenResponseBody)}}
-	p := CreateGoogle(ProviderSettings{
-		BaseURL: "https://example.test/v1beta",
-		APIKey:  "secret",
-		Fetch:   f,
-		Retry:   &RetryOptions{MaxRetries: 0},
-	})
-	_, err := p.ImageModel("imagen-4.0-generate-001").DoGenerate(context.Background(), ImageGenerateOptions{Prompt: "draw"})
-	if err != nil {
-		t.Fatalf("DoGenerate error = %v", err)
-	}
-	if !strings.HasSuffix(f.requests[0].URL.Path, ":predict") {
-		t.Errorf("path = %q (want :predict suffix)", f.requests[0].URL.Path)
+// TestImage_DispatchGeminiToGenerateContent verifies Gemini image models
+// (including nano-banana-2.1 and nano-banana-3) route to :generateContent.
+func TestImage_DispatchGeminiToGenerateContent(t *testing.T) {
+	for _, modelID := range []string{
+		"gemini-2.5-flash-image",
+		"gemini-nano-banana-2.1",
+		"gemini-nano-banana-3",
+	} {
+		t.Run(modelID, func(t *testing.T) {
+			f := &recordingFetcher{responses: []*http.Response{testResponse(200, geminiImageResponseBody)}}
+			p := CreateGoogle(ProviderSettings{
+				BaseURL: "https://example.test/v1beta",
+				APIKey:  "secret",
+				Fetch:   f,
+				Retry:   &RetryOptions{MaxRetries: 0},
+			})
+			_, err := p.ImageModel(modelID).DoGenerate(t.Context(), ImageGenerateOptions{Prompt: "draw"})
+			if err != nil {
+				t.Fatalf("DoGenerate error = %v", err)
+			}
+			wantSuffix := "/models/" + modelID + ":generateContent"
+			if !strings.HasSuffix(f.requests[0].URL.Path, wantSuffix) {
+				t.Errorf("path = %q (want suffix %q)", f.requests[0].URL.Path, wantSuffix)
+			}
+		})
 	}
 }
 
@@ -655,12 +695,12 @@ func TestImage_ProviderErrorPropagated(t *testing.T) {
 		APIKey:  "secret",
 		Retry:   &RetryOptions{MaxRetries: 0},
 	})
-	_, err := p.ImageModel("imagen-4.0-generate-001").DoGenerate(context.Background(), ImageGenerateOptions{Prompt: "draw"})
+	_, err := p.ImageModel("gemini-2.5-flash-image").DoGenerate(t.Context(), ImageGenerateOptions{Prompt: "draw"})
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	var apiErr *APICallError
-	if !errors.As(err, &apiErr) {
+	apiErr, ok := errors.AsType[*APICallError](err)
+	if !ok {
 		t.Fatalf("err = %T, want *APICallError", err)
 	}
 	if apiErr.Status != http.StatusInternalServerError {
@@ -677,4 +717,11 @@ func hasWarning(warnings []Warning, wantType, wantFeature string) bool {
 		}
 	}
 	return false
+}
+
+func equalBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }

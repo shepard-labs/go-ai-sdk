@@ -29,32 +29,37 @@ type GoogleJSONAccumulator struct {
 	pathStack   []pathEntry
 	stringOpen  bool
 	closed      bool
-	accumulated map[string]any  // structured view of the current state
-	hasValue    map[string]bool // path strings that have a set value
-}
-
-func (a *GoogleJSONAccumulator) pathKey(segments []any) string {
-	var b strings.Builder
-	for i, s := range segments {
-		if i > 0 {
-			b.WriteByte('/')
-		}
-		switch v := s.(type) {
-		case string:
-			b.WriteString(v)
-		case int:
-			b.WriteString(strconv.Itoa(v))
-		default:
-			fmt.Fprintf(&b, "?%T", v)
-		}
-	}
-	return b.String()
+	accumulated map[string]any // structured view of the current state
 }
 
 func (a *GoogleJSONAccumulator) ensureAccumulated() {
 	if a.accumulated == nil {
 		a.accumulated = map[string]any{}
-		a.hasValue = map[string]bool{}
+	}
+}
+
+func getChild(cur any, seg any) (any, bool) {
+	switch v := cur.(type) {
+	case map[string]any:
+		switch k := seg.(type) {
+		case string:
+			val, ok := v[k]
+			return val, ok
+		case int:
+			val, ok := v[strconv.Itoa(k)]
+			return val, ok
+		}
+		return nil, false
+	case []any:
+		if idx, ok := seg.(int); ok {
+			if idx < 0 || idx >= len(v) {
+				return nil, false
+			}
+			return v[idx], true
+		}
+		return nil, false
+	default:
+		return nil, false
 	}
 }
 
@@ -64,30 +69,53 @@ func (a *GoogleJSONAccumulator) getNested(segments []any) (any, bool) {
 	}
 	var cur any = a.accumulated
 	for _, seg := range segments {
-		switch v := cur.(type) {
-		case map[string]any:
-			key, ok := seg.(string)
-			if !ok {
-				return nil, false
-			}
-			cur, ok = v[key]
-			if !ok {
-				return nil, false
-			}
-		case []any:
-			idx, ok := seg.(int)
-			if !ok {
-				return nil, false
-			}
-			if idx < 0 || idx >= len(v) {
-				return nil, false
-			}
-			cur = v[idx]
-		default:
+		next, ok := getChild(cur, seg)
+		if !ok {
 			return nil, false
 		}
+		cur = next
 	}
 	return cur, true
+}
+
+func setNestedValue(cur any, segments []any, value any) any {
+	if len(segments) == 0 {
+		return value
+	}
+	switch s := segments[0].(type) {
+	case string:
+		if arr, ok := cur.([]any); ok {
+			// Non-index string keys on an array are not array elements and
+			// are not serialized into JSON arrays.
+			return arr
+		}
+		m, ok := cur.(map[string]any)
+		if !ok || m == nil {
+			m = map[string]any{}
+		}
+		m[s] = setNestedValue(m[s], segments[1:], value)
+		return m
+	case int:
+		if s < 0 {
+			return cur
+		}
+		if m, ok := cur.(map[string]any); ok && m != nil {
+			key := strconv.Itoa(s)
+			m[key] = setNestedValue(m[key], segments[1:], value)
+			return m
+		}
+		arr, ok := cur.([]any)
+		if !ok {
+			arr = []any{}
+		}
+		for len(arr) <= s {
+			arr = append(arr, nil)
+		}
+		arr[s] = setNestedValue(arr[s], segments[1:], value)
+		return arr
+	default:
+		return cur
+	}
 }
 
 func (a *GoogleJSONAccumulator) setNested(segments []any, value any) {
@@ -95,53 +123,68 @@ func (a *GoogleJSONAccumulator) setNested(segments []any, value any) {
 	if len(segments) == 0 {
 		return
 	}
+	if m, ok := setNestedValue(a.accumulated, segments, value).(map[string]any); ok {
+		a.accumulated = m
+	}
+}
+
+// canonicalArrayIndex reports whether s is a canonical JS array-index string
+// ("0", "1", ... with no leading zeros, signs, or whitespace) below 2^32-1.
+func canonicalArrayIndex(s string) (int, bool) {
+	if s == "" || (s[0] == '0' && len(s) > 1) {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || n >= 1<<32-1 {
+		return 0, false
+	}
+	return int(n), true
+}
+
+// normalizeAndCheckIndexes normalizes canonical dotted array indexes in place
+// (only while traversing an existing array, leaving numeric object keys as
+// strings) and checks that every array index is an existing element or the
+// next one. A missing or null parent is treated as a new array starting at 0.
+func (a *GoogleJSONAccumulator) normalizeAndCheckIndexes(segments []any) bool {
 	var cur any = a.accumulated
-	for i, seg := range segments[:len(segments)-1] {
-		switch v := cur.(type) {
-		case map[string]any:
-			key, ok := seg.(string)
-			if !ok {
-				return
-			}
-			nv, exists := v[key]
-			if !exists {
-				nv = map[string]any{}
-				v[key] = nv
-			}
-			cur = nv
-			_ = i
-		case []any:
-			idx, ok := seg.(int)
-			if !ok {
-				return
-			}
-			for len(v) <= idx {
-				v = append(v, map[string]any{})
-			}
-			cur = v[idx]
-		default:
-			return
-		}
+	if cur == nil {
+		cur = map[string]any{}
 	}
-	last := segments[len(segments)-1]
-	switch v := cur.(type) {
-	case map[string]any:
-		key, ok := last.(string)
+	for i, seg := range segments {
+		pathSegment := seg
+		if arr, ok := cur.([]any); ok && arr != nil {
+			if s, ok := pathSegment.(string); ok {
+				if idx, ok := canonicalArrayIndex(s); ok {
+					pathSegment = idx
+					segments[i] = idx
+				}
+			}
+		}
+		if idx, ok := pathSegment.(int); ok {
+			length, hasLength := 0, false
+			if arr, ok := cur.([]any); ok {
+				length = len(arr)
+				hasLength = true
+			} else if cur == nil {
+				length = 0
+				hasLength = true
+			}
+			if hasLength && idx > length {
+				return false
+			}
+		}
+		next, ok := getChild(cur, pathSegment)
 		if !ok {
-			return
+			next = nil
 		}
-		v[key] = value
-	case []any:
-		idx, ok := last.(int)
-		if !ok {
-			return
-		}
-		for len(v) <= idx {
-			v = append(v, nil)
-		}
-		v[idx] = value
+		cur = next
 	}
-	a.hasValue[a.pathKey(segments)] = true
+	return true
 }
 
 type pathEntry struct {
@@ -212,69 +255,131 @@ func (a *GoogleJSONAccumulator) parsePath(path string) ([]any, error) {
 
 // Push consumes a single partial-args entry and returns the JSON text
 // fragment to append to the call's input. Callers should concatenate each
-// returned fragment in order. Once a string is no longer marked
-// WillContinue (or no string was ever opened mid-stream), Finalize must
-// be called to emit the closing characters.
+// returned fragment in order and append Finalize's closing fragment once
+// the stream ends. Skipped entries (non-contiguous array indexes, value-less
+// terminators on existing paths, root paths, and willContinue placeholders)
+// return an empty fragment with no error.
 func (a *GoogleJSONAccumulator) Push(arg internal.APIPartialArg) (string, error) {
 	if a.closed {
 		return "", fmt.Errorf("google: Push after Finalize")
 	}
-	segments, err := a.parsePath(arg.JSONPath)
+
+	value, valueJSON, hasValue := resolvePartialArgValue(arg)
+	// Vertex terminates an array with a value-less `$.path[]` entry and an
+	// object with a value-less `$.path{}` entry. For an empty container, that
+	// terminator is the only entry sent for the path.
+	isArrayTerminator := !hasValue && strings.HasSuffix(arg.JSONPath, "[]")
+	isObjectTerminator := !hasValue && strings.HasSuffix(arg.JSONPath, "{}")
+	jsonPath := arg.JSONPath
+	if isArrayTerminator || isObjectTerminator {
+		jsonPath = jsonPath[:len(jsonPath)-2]
+	}
+	rawPath := strings.TrimPrefix(jsonPath, "$.")
+	if rawPath == "" || rawPath == "$" {
+		return "", nil
+	}
+
+	segments, err := a.parsePath(rawPath)
 	if err != nil {
 		return "", err
 	}
 	if len(segments) == 0 {
 		return "", nil
 	}
-	// String continuation: if a string was started (willContinue=true) and
-	// another string push comes at the same path, append the new value to
-	// the existing string and emit just the escaped text fragment.
-	if arg.StringValue != nil {
-		if existing, ok := a.getNested(segments); ok {
-			if prev, ok := existing.(string); ok {
-				newStr := prev + *arg.StringValue
-				a.setNested(segments, newStr)
-				if arg.WillContinue {
-					a.stringOpen = true
-				}
-				// Emit the escaped text (the part to be appended
-				// between the previously-opened quote and the
-				// eventual close quote).
-				return escapeJSONString(*arg.StringValue), nil
+	if !a.normalizeAndCheckIndexes(segments) {
+		return "", nil
+	}
+
+	existingValue, exists := a.getNested(segments)
+	if arg.StringValue != nil && exists {
+		if prev, ok := existingValue.(string); ok {
+			a.setNested(segments, prev+*arg.StringValue)
+			delta := escapeJSONString(*arg.StringValue)
+			if !arg.WillContinue {
+				delta += a.closeOpenString()
 			}
+			return delta, nil
 		}
 	}
-	var frag strings.Builder
-	if a.stringOpen {
-		frag.WriteByte('"')
-		a.stringOpen = false
+
+	if !hasValue {
+		// A value-less entry for a path without a value is an empty container
+		// (an empty container has no leaves to stream). Value-less entries for
+		// existing paths are string, array, or object terminators. A string
+		// terminator closes the open string; container terminators are ignored.
+		if exists {
+			if _, isStr := existingValue.(string); isStr && !arg.WillContinue {
+				return a.closeOpenString(), nil
+			}
+			return "", nil
+		}
+		if arg.WillContinue {
+			return "", nil
+		}
+
+		var containerVal any = map[string]any{}
+		if isArrayTerminator {
+			containerVal = []any{}
+		}
+		a.setNested(segments, containerVal)
+		return a.emitContainer(segments, isArrayTerminator), nil
 	}
-	// Open the root on first call.
+
+	a.setNested(segments, value)
+	return a.emitNavigationTo(segments, arg, valueJSON), nil
+}
+
+func (a *GoogleJSONAccumulator) closeOpenString() string {
+	if !a.stringOpen {
+		return ""
+	}
+	a.stringOpen = false
+	return `"`
+}
+
+func (a *GoogleJSONAccumulator) ensureRoot() string {
 	if len(a.pathStack) == 0 {
 		a.pathStack = append(a.pathStack, pathEntry{segment: "", isArray: false, childCount: 0})
-		frag.WriteByte('{')
+		return "{"
 	}
-	targetContainer := segments[:len(segments)-1]
-	leaf := segments[len(segments)-1]
-	commonDepth := a.findCommonStackDepth(targetContainer)
-	frag.WriteString(a.closeDownTo(commonDepth))
-	frag.WriteString(a.openDownTo(targetContainer, leaf))
-	valueJSON, emitValueJSON, err := resolvePartialArgValue(arg)
-	if err != nil {
-		return "", err
+	return ""
+}
+
+// emitNavigationTo navigates to targetSegments, writes the leaf value, and
+// returns the emitted JSON text fragment.
+func (a *GoogleJSONAccumulator) emitNavigationTo(targetSegments []any, arg internal.APIPartialArg, valueJSON string) string {
+	var fragment strings.Builder
+	fragment.WriteString(a.closeOpenString())
+	fragment.WriteString(a.ensureRoot())
+
+	targetContainerSegments := targetSegments[:len(targetSegments)-1]
+	leafSegment := targetSegments[len(targetSegments)-1]
+
+	commonDepth := a.findCommonStackDepth(targetContainerSegments)
+	fragment.WriteString(a.closeDownTo(commonDepth))
+	fragment.WriteString(a.openDownTo(targetContainerSegments, leafSegment))
+	fragment.WriteString(a.emitLeaf(leafSegment, arg, valueJSON))
+
+	return fragment.String()
+}
+
+// emitContainer navigates to targetSegments and opens an empty array or object
+// container there, leaving it open on the path stack so children can follow.
+func (a *GoogleJSONAccumulator) emitContainer(targetSegments []any, isArray bool) string {
+	var fragment strings.Builder
+	fragment.WriteString(a.closeOpenString())
+	fragment.WriteString(a.ensureRoot())
+
+	commonDepth := a.findCommonStackDepth(targetSegments)
+	fragment.WriteString(a.closeDownTo(commonDepth))
+
+	var leafSegment any = ""
+	if isArray {
+		leafSegment = 0
 	}
-	frag.WriteString(a.emitLeaf(leaf, arg, valueJSON, emitValueJSON))
-	// Track the value for future continuation detection.
-	if err == nil {
-		var v any
-		if arg.StringValue != nil {
-			v = *arg.StringValue
-		} else {
-			v = valueJSON
-		}
-		a.setNested(segments, v)
-	}
-	return frag.String(), nil
+	fragment.WriteString(a.openDownTo(targetSegments, leafSegment))
+
+	return fragment.String()
 }
 
 // findCommonStackDepth returns the deepest stack index (0-based) such that
@@ -297,11 +402,6 @@ func (a *GoogleJSONAccumulator) findCommonStackDepth(target []any) int {
 }
 
 func pathEqual(a, b any) bool {
-	af, aok := a.(float64)
-	bf, bok := b.(float64)
-	if aok && bok {
-		return af == bf
-	}
 	return a == b
 }
 
@@ -365,7 +465,7 @@ func (a *GoogleJSONAccumulator) openDownTo(targetContainer []any, leaf any) stri
 }
 
 // emitLeaf writes the leaf's separator, key (for objects), and value.
-func (a *GoogleJSONAccumulator) emitLeaf(leaf any, arg internal.APIPartialArg, valueJSON, emitValueJSON string) string {
+func (a *GoogleJSONAccumulator) emitLeaf(leaf any, arg internal.APIPartialArg, valueJSON string) string {
 	var frag strings.Builder
 	container := &a.pathStack[len(a.pathStack)-1]
 	if container.childCount > 0 {
@@ -380,68 +480,55 @@ func (a *GoogleJSONAccumulator) emitLeaf(leaf any, arg internal.APIPartialArg, v
 	}
 	if arg.StringValue != nil && arg.WillContinue {
 		// Open the string without closing it; remember to close later.
-		frag.WriteString(emitValueJSON[:len(emitValueJSON)-1]) // strip the closing quote
+		frag.WriteString(valueJSON[:len(valueJSON)-1]) // strip the closing quote
 		a.stringOpen = true
 	} else {
-		frag.WriteString(emitValueJSON)
+		frag.WriteString(valueJSON)
 	}
-	_ = valueJSON
 	return frag.String()
 }
 
-// resolvePartialArgValue returns the canonical JSON-encoded value and
-// the value-with-trailing-encoding. For strings, emitValueJSON is the
-// JSON-quoted form; for willContinue, emitLeaf strips the closing
-// quote.
-func resolvePartialArgValue(arg internal.APIPartialArg) (string, string, error) {
+// resolvePartialArgValue extracts the first non-null typed value from a
+// partial arg and returns its Go value and JSON encoding. ok is false when
+// the entry carries no value field (a terminator or placeholder).
+func resolvePartialArgValue(arg internal.APIPartialArg) (value any, valueJSON string, ok bool) {
 	switch {
 	case arg.StringValue != nil:
-		j, _ := jsonStringEncode(*arg.StringValue)
-		return j, j, nil
+		return *arg.StringValue, jsonStringEncode(*arg.StringValue), true
 	case arg.NumberValue != nil:
 		s := strconv.FormatFloat(*arg.NumberValue, 'f', -1, 64)
-		return s, s, nil
+		return *arg.NumberValue, s, true
 	case arg.BoolValue != nil:
 		if *arg.BoolValue {
-			return "true", "true", nil
+			return true, "true", true
 		}
-		return "false", "false", nil
+		return false, "false", true
 	case arg.NullValue != nil:
-		return "null", "null", nil
+		return nil, "null", true
 	}
-	return "", "", fmt.Errorf("google: partialArg has no value field")
+	return nil, "", false
 }
 
-func jsonStringEncode(s string) (string, error) {
-	var b strings.Builder
-	b.WriteByte('"')
-	b.WriteString(escapeJSONString(s))
-	b.WriteByte('"')
-	return b.String(), nil
+func jsonStringEncode(s string) string {
+	return `"` + escapeJSONString(s) + `"`
 }
 
 // Finalize emits any remaining closing characters. The returned string
-// closes any open string and any open containers. After Finalize the
-// accumulator must not be used again.
+// closes any open string and any open containers (or returns "{}" if nothing
+// was emitted). After Finalize the accumulator must not be used again.
 func (a *GoogleJSONAccumulator) Finalize() (string, error) {
 	if a.closed {
 		return "", nil
 	}
 	a.closed = true
-	var b strings.Builder
-	if a.stringOpen {
-		b.WriteByte('"')
+	a.ensureAccumulated()
+	if len(a.pathStack) == 0 {
 		a.stringOpen = false
+		return "{}", nil
 	}
-	for len(a.pathStack) > 0 {
-		entry := a.pathStack[len(a.pathStack)-1]
-		a.pathStack = a.pathStack[:len(a.pathStack)-1]
-		if entry.isArray {
-			b.WriteByte(']')
-		} else {
-			b.WriteByte('}')
-		}
-	}
+	var b strings.Builder
+	b.WriteString(a.closeOpenString())
+	b.WriteString(a.closeDownTo(0))
 	return b.String(), nil
 }
 

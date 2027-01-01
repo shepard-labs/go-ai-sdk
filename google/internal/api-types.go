@@ -17,8 +17,10 @@ type APIGenerateContentRequest struct {
 	Tools             []APITool            `json:"tools,omitempty"`
 	ToolConfig        *APIToolConfig       `json:"toolConfig,omitempty"`
 	CachedContent     string               `json:"cachedContent,omitempty"`
+	CacheControl      map[string]any       `json:"cacheControl,omitempty"`
 	Labels            map[string]string    `json:"labels,omitempty"`
 	ServiceTier       string               `json:"serviceTier,omitempty"`
+	ContinuationToken string               `json:"continuationToken,omitempty"`
 }
 
 // APIContent represents a single content turn (role + parts).
@@ -40,6 +42,16 @@ type APIPart struct {
 	ToolResponse        *APIServerToolResponse  `json:"toolResponse,omitempty"`
 	ExecutableCode      *APIExecutableCode      `json:"executableCode,omitempty"`
 	CodeExecutionResult *APICodeExecutionResult `json:"codeExecutionResult,omitempty"`
+
+	// Per-part file inspection and speech metadata.
+	VideoMetadata       map[string]any `json:"videoMetadata,omitempty"`
+	MediaResolution     map[string]any `json:"mediaResolution,omitempty"`
+	MediaProcessing     string         `json:"mediaProcessing,omitempty"`
+	DocumentMetadata    map[string]any `json:"documentMetadata,omitempty"`
+	SpreadsheetMetadata map[string]any `json:"spreadsheetMetadata,omitempty"`
+	AudioMetadata       map[string]any `json:"audioMetadata,omitempty"`
+	ImageMetadata       map[string]any `json:"imageMetadata,omitempty"`
+	SpeechMetadata      map[string]any `json:"speechMetadata,omitempty"`
 }
 
 // APIInlineData carries base64-encoded inline binary data.
@@ -119,6 +131,8 @@ type APIGenerationConfig struct {
 	Seed               *int               `json:"seed,omitempty"`
 	ResponseMimeType   string             `json:"responseMimeType,omitempty"`
 	ResponseSchema     any                `json:"responseSchema,omitempty"`
+	ResponseJsonSchema any                `json:"responseJsonSchema,omitempty"`
+	ResponseFormat     map[string]any     `json:"responseFormat,omitempty"`
 	ResponseModalities []string           `json:"responseModalities,omitempty"`
 	AudioTimestamp     *bool              `json:"audioTimestamp,omitempty"`
 	ThinkingConfig     *APIThinkingConfig `json:"thinkingConfig,omitempty"`
@@ -138,12 +152,15 @@ type APIThinkingConfig struct {
 type APIImageConfig struct {
 	AspectRatio string `json:"aspectRatio,omitempty"`
 	ImageSize   string `json:"imageSize,omitempty"`
+	Background  string `json:"background,omitempty"` // "AUTO" | "TRANSPARENT" | "OPAQUE"
+	Task        string `json:"task,omitempty"`       // "UPSCALE" | "SVG_LAYERING"
 }
 
 // APISpeechConfig carries TTS voice configuration.
 type APISpeechConfig struct {
 	VoiceConfig             *APISingleVoiceConfig       `json:"voiceConfig,omitempty"`
 	MultiSpeakerVoiceConfig *APIMultiSpeakerVoiceConfig `json:"multiSpeakerVoiceConfig,omitempty"`
+	LanguageCode            string                      `json:"languageCode,omitempty"`
 }
 
 // APISingleVoiceConfig names a single prebuilt voice.
@@ -231,17 +248,29 @@ type APILatLng struct {
 
 // APIGenerateContentResponse is the wire shape of the :generateContent response.
 type APIGenerateContentResponse struct {
-	Candidates     []APICandidate     `json:"candidates,omitempty"`
-	PromptFeedback *APIPromptFeedback `json:"promptFeedback,omitempty"`
-	UsageMetadata  *APIUsageMetadata  `json:"usageMetadata,omitempty"`
-	ModelVersion   string             `json:"modelVersion,omitempty"`
-	ResponseID     string             `json:"responseId,omitempty"`
+	Candidates        []APICandidate     `json:"candidates,omitempty"`
+	PromptFeedback    *APIPromptFeedback `json:"promptFeedback,omitempty"`
+	UsageMetadata     *APIUsageMetadata  `json:"usageMetadata,omitempty"`
+	Error             *APIResponseError  `json:"error,omitempty"`
+	ModelVersion      string             `json:"modelVersion,omitempty"`
+	ResponseID        string             `json:"responseId,omitempty"`
+	ContinuationToken string             `json:"continuationToken,omitempty"`
+}
+
+// APIResponseError is the Google error envelope embedded in streamed or failed responses.
+type APIResponseError struct {
+	Code    any    `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+	Status  string `json:"status,omitempty"`
+	Details []any  `json:"details,omitempty"`
 }
 
 // APICandidate is a single response candidate.
 type APICandidate struct {
 	Content            APIContent             `json:"content"`
 	FinishReason       string                 `json:"finishReason,omitempty"`
+	FinishMessage      string                 `json:"finishMessage,omitempty"`
+	ContinuationToken  string                 `json:"continuationToken,omitempty"`
 	SafetyRatings      []APISafetyRating      `json:"safetyRatings,omitempty"`
 	CitationMetadata   *APICitationMetadata   `json:"citationMetadata,omitempty"`
 	GroundingMetadata  *APIGroundingMetadata  `json:"groundingMetadata,omitempty"`
@@ -251,8 +280,9 @@ type APICandidate struct {
 
 // APIPromptFeedback carries prompt-level safety feedback.
 type APIPromptFeedback struct {
-	BlockReason   string            `json:"blockReason,omitempty"`
-	SafetyRatings []APISafetyRating `json:"safetyRatings,omitempty"`
+	BlockReason        string            `json:"blockReason,omitempty"`
+	BlockReasonMessage string            `json:"blockReasonMessage,omitempty"`
+	SafetyRatings      []APISafetyRating `json:"safetyRatings,omitempty"`
 }
 
 // APISafetyRating carries a per-category safety rating.
@@ -315,10 +345,11 @@ type APIImageChunk struct {
 
 // APIRetrievedChunk is a retrieved-context grounding chunk.
 type APIRetrievedChunk struct {
-	URI             string `json:"uri,omitempty"`
-	Title           string `json:"title,omitempty"`
-	Text            string `json:"text,omitempty"`
-	FileSearchStore string `json:"fileSearchStore,omitempty"`
+	URI             string           `json:"uri,omitempty"`
+	Title           string           `json:"title,omitempty"`
+	Text            string           `json:"text,omitempty"`
+	FileSearchStore string           `json:"fileSearchStore,omitempty"`
+	CustomMetadata  []map[string]any `json:"customMetadata,omitempty"`
 }
 
 // APIMapsChunk is a Maps grounding chunk.
@@ -349,19 +380,47 @@ type APIRetrievalMetadata struct {
 
 // APIURLContextMetadata carries URL-context tool metadata.
 type APIURLContextMetadata struct {
-	URLMetadata []string `json:"urlMetadata,omitempty"`
+	URLMetadata []APIURLMetadata `json:"urlMetadata,omitempty"`
+}
+
+// APIURLMetadata describes a single URL retrieved by the URL context tool.
+type APIURLMetadata struct {
+	RetrievedURL       string `json:"retrievedUrl,omitempty"`
+	URLRetrievalStatus string `json:"urlRetrievalStatus,omitempty"`
 }
 
 // APIUsageMetadata carries token usage from the response.
 type APIUsageMetadata struct {
-	PromptTokenCount        int                     `json:"promptTokenCount"`
-	CachedContentTokenCount int                     `json:"cachedContentTokenCount"`
-	CandidatesTokenCount    int                     `json:"candidatesTokenCount"`
-	ThoughtsTokenCount      int                     `json:"thoughtsTokenCount"`
-	TotalTokenCount         int                     `json:"totalTokenCount"`
-	PromptTokensDetails     []APIModalityTokenCount `json:"promptTokensDetails,omitempty"`
-	CandidatesTokensDetails []APIModalityTokenCount `json:"candidatesTokensDetails,omitempty"`
-	TrafficType             string                  `json:"trafficType,omitempty"`
+	PromptTokenCount           int                     `json:"promptTokenCount"`
+	CachedContentTokenCount    int                     `json:"cachedContentTokenCount"`
+	CandidatesTokenCount       int                     `json:"candidatesTokenCount"`
+	ThoughtsTokenCount         int                     `json:"thoughtsTokenCount"`
+	TotalTokenCount            int                     `json:"totalTokenCount"`
+	ToolUsePromptTokenCount    *int                    `json:"toolUsePromptTokenCount,omitempty"`
+	InitialPromptTokenCount    *int                    `json:"initialPromptTokenCount,omitempty"`
+	PromptTokensDetails        []APIModalityTokenCount `json:"promptTokensDetails,omitempty"`
+	CandidatesTokensDetails    []APIModalityTokenCount `json:"candidatesTokensDetails,omitempty"`
+	CacheTokensDetails         []APIModalityTokenCount `json:"cacheTokensDetails,omitempty"`
+	ToolUsePromptTokensDetails []APIModalityTokenCount `json:"toolUsePromptTokensDetails,omitempty"`
+	TrafficType                string                  `json:"trafficType,omitempty"`
+	ServiceTier                string                  `json:"serviceTier,omitempty"`
+
+	// Raw preserves the verbatim JSON bytes when decoded via encoding/json.
+	// It is never emitted when marshalling.
+	Raw json.RawMessage `json:"-"`
+}
+
+// UnmarshalJSON decodes usage metadata and retains the original JSON payload
+// so Usage.Raw can preserve fields not modeled by APIUsageMetadata.
+func (u *APIUsageMetadata) UnmarshalJSON(data []byte) error {
+	type plain APIUsageMetadata
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*u = APIUsageMetadata(decoded)
+	u.Raw = append(json.RawMessage(nil), data...)
+	return nil
 }
 
 // APIModalityTokenCount carries per-modality token count.

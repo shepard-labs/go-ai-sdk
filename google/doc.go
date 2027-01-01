@@ -41,6 +41,9 @@
 //   - Image models: [Provider.ImageModel] / [Provider.Image]
 //   - Video models: [Provider.VideoModel] / [Provider.Video]
 //   - Speech models: [Provider.SpeechModel] / [Provider.Speech]
+//   - Decision models: [Provider.DecisionModel] / [Provider.EvaluationModel]
+//   - Extraction models: [Provider.ExtractionModel]
+//   - Batch API: [Provider.Batch]
 //   - Files API: [Provider.Files]
 //   - Provider tools: [Provider.Tools]
 //
@@ -52,7 +55,7 @@
 // # Version
 //
 // The package version is reported in the User-Agent header as
-// ai-sdk-go/google/<Version>.
+// ai-sdk-go-google/<Version>.
 //
 // # Provider-Specific Options
 //

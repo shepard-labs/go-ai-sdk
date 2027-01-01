@@ -31,16 +31,59 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/shepard-labs/go-ai-sdk/google/internal"
 )
 
+var (
+	base64DataURLPattern    = regexp.MustCompile(`(?s)^data:([^;,]+);base64,(.+)$`)
+	gsURLPattern            = regexp.MustCompile(`^gs://.*$`)
+	gcsFunctionResponseMIME = map[string]bool{
+		"image/png":       true,
+		"image/jpeg":      true,
+		"image/webp":      true,
+		"application/pdf": true,
+		"text/plain":      true,
+	}
+)
+
+// PromptConvertOptions configures endpoint-dependent behavior when converting
+// SDK messages to Gemini wire contents.
+type PromptConvertOptions struct {
+	// IncludeFunctionCallIDs controls whether functionCall.id and
+	// functionResponse.id are emitted on the wire. Gemini Developer API
+	// accepts them; Vertex AI rejects them. Defaults to true in ConvertPrompt.
+	IncludeFunctionCallIDs bool
+	// IsVertexLike reports whether the request targets Vertex AI (or uses
+	// vertex provider options). When true, supported gs:// tool-result file
+	// URLs are forwarded natively as functionResponse.parts[].fileData on
+	// Gemini 3+, while Google Generative Language Files API URLs are not.
+	// When unset and IncludeFunctionCallIDs is false, Vertex behavior is
+	// inferred so callers passing only IncludeFunctionCallIDs: !isVertex get
+	// both rules.
+	IsVertexLike bool
+}
+
+func (o PromptConvertOptions) isVertexLike() bool {
+	return o.IsVertexLike || !o.IncludeFunctionCallIDs
+}
+
 // ConvertPrompt walks opts.Messages and returns the wire contents, optional
 // top-level system instruction, and any non-fatal warnings (e.g. dropped
 // unknown parts).
 func ConvertPrompt(modelID string, opts GenerateOptions) ([]internal.APIContent, *internal.APIContent, []Warning, error) {
-	contents, system, warnings, err := convertToGoogleMessages(modelID, opts.Messages)
+	return ConvertPromptWithOptions(modelID, opts, PromptConvertOptions{
+		IncludeFunctionCallIDs: true,
+	})
+}
+
+// ConvertPromptWithOptions walks opts.Messages using the supplied endpoint
+// options and returns the wire contents, optional top-level system
+// instruction, and any non-fatal warnings (e.g. dropped unknown parts).
+func ConvertPromptWithOptions(modelID string, opts GenerateOptions, pOpts PromptConvertOptions) ([]internal.APIContent, *internal.APIContent, []Warning, error) {
+	contents, system, warnings, err := convertToGoogleMessages(modelID, opts.Messages, pOpts)
 	if err != nil {
 		return nil, nil, warnings, err
 	}
@@ -48,10 +91,11 @@ func ConvertPrompt(modelID string, opts GenerateOptions) ([]internal.APIContent,
 }
 
 // convertToGoogleMessages is the main prompt-conversion entry point.
-func convertToGoogleMessages(modelID string, messages []Message) ([]internal.APIContent, *internal.APIContent, []Warning, error) {
+func convertToGoogleMessages(modelID string, messages []Message, pOpts PromptConvertOptions) ([]internal.APIContent, *internal.APIContent, []Warning, error) {
 	cap := ModelCapabilitiesForID(modelID)
 	supportsFunctionResponseParts := isGemini3(modelID)
 	gemma := isGemma(modelID)
+	codeExecCallIDs := make(map[string]bool)
 
 	var systemTexts []string
 	var systemSeen bool
@@ -110,7 +154,7 @@ func convertToGoogleMessages(modelID string, messages []Message) ([]internal.API
 				appendPart("user", p)
 			}
 		case AssistantMessage:
-			parts, ws, err := convertAssistantParts(modelID, msg.Content)
+			parts, ws, err := convertAssistantParts(modelID, msg.Content, pOpts, codeExecCallIDs)
 			if err != nil {
 				return nil, nil, append(warnings, ws...), err
 			}
@@ -119,13 +163,14 @@ func convertToGoogleMessages(modelID string, messages []Message) ([]internal.API
 				appendPart("model", p)
 			}
 		case ToolMessage:
-			parts, ws, err := convertToolParts(modelID, msg.Content, supportsFunctionResponseParts)
+			codeExecParts, userParts, ws, err := convertToolParts(modelID, msg.Content, supportsFunctionResponseParts, pOpts, codeExecCallIDs)
 			if err != nil {
 				return nil, nil, append(warnings, ws...), err
 			}
 			warnings = append(warnings, ws...)
 			// Decide whether the parts belong in a new "user" content (default)
-			// or are appended to the last "model" content (server tool response).
+			// or are appended to the last "model" content (server tool response
+			// or native codeExecutionResult replay).
 			server := isServerToolResponse(msg)
 			if server {
 				// Flush any pending content so the model content we want to
@@ -134,12 +179,22 @@ func convertToGoogleMessages(modelID string, messages []Message) ([]internal.API
 				if len(contents) > 0 && contents[len(contents)-1].Role == "model" {
 					// Append to the last "model" content.
 					last := &contents[len(contents)-1]
-					last.Parts = append(last.Parts, parts...)
+					last.Parts = append(last.Parts, codeExecParts...)
+					last.Parts = append(last.Parts, userParts...)
 					continue
 				}
 				// No prior model content; fall through to a new user content.
+				userParts = append(codeExecParts, userParts...)
+			} else if len(codeExecParts) > 0 {
+				flushCurrent()
+				if len(contents) > 0 && contents[len(contents)-1].Role == "model" {
+					last := &contents[len(contents)-1]
+					last.Parts = append(last.Parts, codeExecParts...)
+				} else {
+					userParts = append(codeExecParts, userParts...)
+				}
 			}
-			for _, p := range parts {
+			for _, p := range userParts {
 				appendPart("user", p)
 			}
 		default:
@@ -204,18 +259,18 @@ func imageParts(part ImageContent) ([]internal.APIPart, []Warning, error) {
 	src := part.Source
 	if src.Type == "url" || src.Type == "reference" {
 		uri := src.URL
-		return []internal.APIPart{thoughtSignatureWrap(internal.APIPart{
+		return []internal.APIPart{attachFilePartOptions(thoughtSignatureWrap(internal.APIPart{
 			FileData: &internal.APIFileData{MimeType: src.MediaType, FileURI: uri},
-		}, part.ProviderOptions)}, nil, nil
+		}, part.ProviderOptions), part.ProviderOptions)}, nil, nil
 	}
 	data := src.Data
 	if data == "" && src.URL != "" {
 		// Allow callers to supply base64 in URL.
 		data = src.URL
 	}
-	return []internal.APIPart{thoughtSignatureWrap(internal.APIPart{
+	return []internal.APIPart{attachFilePartOptions(thoughtSignatureWrap(internal.APIPart{
 		InlineData: &internal.APIInlineData{MimeType: src.MediaType, Data: data},
-	}, part.ProviderOptions)}, nil, nil
+	}, part.ProviderOptions), part.ProviderOptions)}, nil, nil
 }
 
 // audioDocumentVideoParts handles audio/document/video content where the wire
@@ -223,51 +278,110 @@ func imageParts(part ImageContent) ([]internal.APIPart, []Warning, error) {
 func audioDocumentVideoParts(kind string, src ImageSource, po ProviderOptions) ([]internal.APIPart, []Warning, error) {
 	_ = kind
 	if src.Type == "url" || src.Type == "reference" {
-		return []internal.APIPart{thoughtSignatureWrap(internal.APIPart{
+		return []internal.APIPart{attachFilePartOptions(thoughtSignatureWrap(internal.APIPart{
 			FileData: &internal.APIFileData{MimeType: src.MediaType, FileURI: src.URL},
-		}, po)}, nil, nil
+		}, po), po)}, nil, nil
 	}
-	return []internal.APIPart{thoughtSignatureWrap(internal.APIPart{
+	return []internal.APIPart{attachFilePartOptions(thoughtSignatureWrap(internal.APIPart{
 		InlineData: &internal.APIInlineData{MimeType: src.MediaType, Data: src.Data},
-	}, po)}, nil, nil
+	}, po), po)}, nil, nil
 }
 
 // fileContentParts converts a FileContent (data/bytes/url) to wire parts.
 func fileContentParts(part FileContent) ([]internal.APIPart, []Warning, error) {
 	po := part.ProviderOptions
 	if u, ok := part.Data.(*url.URL); ok {
-		return []internal.APIPart{thoughtSignatureWrap(internal.APIPart{
-			FileData: &internal.APIFileData{MimeType: part.MediaType, FileURI: u.String()},
-		}, po)}, nil, nil
+		return []internal.APIPart{attachFilePartOptions(thoughtSignatureWrap(internal.APIPart{
+			FileData: &internal.APIFileData{MimeType: part.MediaType, FileURI: formatFileURI(u)},
+		}, po), po)}, nil, nil
 	}
 	if s, ok := part.Data.(string); ok {
-		if isLikelyURL(s) && part.MediaType == "" {
-			return []internal.APIPart{thoughtSignatureWrap(internal.APIPart{
-				FileData: &internal.APIFileData{FileURI: s},
-			}, po)}, nil, nil
+		if isLikelyURL(s) {
+			return []internal.APIPart{attachFilePartOptions(thoughtSignatureWrap(internal.APIPart{
+				FileData: &internal.APIFileData{MimeType: part.MediaType, FileURI: s},
+			}, po), po)}, nil, nil
 		}
 		// Heuristic: base64 if non-empty and not raw URL.
-		return []internal.APIPart{thoughtSignatureWrap(internal.APIPart{
+		return []internal.APIPart{attachFilePartOptions(thoughtSignatureWrap(internal.APIPart{
 			InlineData: &internal.APIInlineData{MimeType: part.MediaType, Data: s},
-		}, po)}, nil, nil
+		}, po), po)}, nil, nil
 	}
 	if b, ok := part.Data.([]byte); ok {
-		return []internal.APIPart{thoughtSignatureWrap(internal.APIPart{
+		return []internal.APIPart{attachFilePartOptions(thoughtSignatureWrap(internal.APIPart{
 			InlineData: &internal.APIInlineData{MimeType: part.MediaType, Data: base64.StdEncoding.EncodeToString(b)},
-		}, po)}, nil, nil
+		}, po), po)}, nil, nil
 	}
 	return nil, nil, InvalidPromptError{Message: fmt.Sprintf("unsupported FileContent.Data type %T", part.Data)}
+}
+
+// formatFileURI returns the wire fileUri for a *url.URL, preserving literal
+// characters (such as spaces) in gs:// object names instead of percent-encoding
+// them via url.URL.String().
+func formatFileURI(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if strings.EqualFold(u.Scheme, "gs") {
+		if u.Opaque != "" {
+			return u.Scheme + ":" + u.Opaque
+		}
+		path := u.Path
+		if u.RawPath != "" {
+			path = u.RawPath
+		}
+		out := u.Scheme + "://" + u.Host + path
+		if u.RawQuery != "" {
+			out += "?" + u.RawQuery
+		}
+		if u.Fragment != "" {
+			out += "#" + u.Fragment
+		}
+		return out
+	}
+	return u.String()
 }
 
 func isLikelyURL(s string) bool {
 	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "gs://")
 }
 
+// attachFilePartOptions copies any supported per-file provider options onto
+// the wire part.
+func attachFilePartOptions(part internal.APIPart, po ProviderOptions) internal.APIPart {
+	opts := ParseFilePartOptions(po)
+	if opts == nil {
+		return part
+	}
+	if opts.MediaResolution != nil {
+		part.MediaResolution = opts.MediaResolution
+	}
+	if opts.MediaProcessing != "" {
+		part.MediaProcessing = opts.MediaProcessing
+	}
+	if opts.DocumentMetadata != nil {
+		part.DocumentMetadata = opts.DocumentMetadata
+	}
+	if opts.SpreadsheetMetadata != nil {
+		part.SpreadsheetMetadata = opts.SpreadsheetMetadata
+	}
+	if opts.AudioMetadata != nil {
+		part.AudioMetadata = opts.AudioMetadata
+	}
+	if opts.VideoMetadata != nil {
+		part.VideoMetadata = opts.VideoMetadata
+	}
+	if opts.ImageMetadata != nil {
+		part.ImageMetadata = opts.ImageMetadata
+	}
+	return part
+}
+
 // convertAssistantParts converts assistant content into wire parts. Client-side
 // tool results inside assistant content are dropped (return nil).
-func convertAssistantParts(modelID string, content []AssistantContent) ([]internal.APIPart, []Warning, error) {
+func convertAssistantParts(modelID string, content []AssistantContent, pOpts PromptConvertOptions, codeExecCallIDs map[string]bool) ([]internal.APIPart, []Warning, error) {
 	var out []internal.APIPart
 	var warnings []Warning
+	modelResponseHasSignedFunctionCall := false
 	for _, c := range content {
 		switch part := c.(type) {
 		case TextContent:
@@ -283,7 +397,7 @@ func convertAssistantParts(modelID string, content []AssistantContent) ([]intern
 			}
 			out = append(out, p)
 		case ToolCallContent:
-			p, ws, err := assistantToolCallPart(modelID, part)
+			p, ws, err := assistantToolCallPart(modelID, part, pOpts, codeExecCallIDs, &modelResponseHasSignedFunctionCall)
 			if err != nil {
 				return nil, warnings, err
 			}
@@ -307,12 +421,43 @@ func convertAssistantParts(modelID string, content []AssistantContent) ([]intern
 }
 
 // assistantToolCallPart converts a single ToolCallContent into a wire part
-// (functionCall for client-side, toolCall for server-side).
-func assistantToolCallPart(modelID string, part ToolCallContent) (internal.APIPart, []Warning, error) {
+// (executableCode for provider-executed code_execution, toolCall for
+// server-side, or functionCall for client-side).
+func assistantToolCallPart(modelID string, part ToolCallContent, pOpts PromptConvertOptions, codeExecCallIDs map[string]bool, modelResponseHasSignedFunctionCall *bool) (internal.APIPart, []Warning, error) {
+	if part.ProviderExecuted && part.ToolName == "code_execution" {
+		execCode, err := parseCodeExecutionInput(part.Input)
+		if err != nil {
+			return internal.APIPart{}, nil, err
+		}
+		if part.ToolCallID != "" {
+			codeExecCallIDs[part.ToolCallID] = true
+		}
+		return internal.APIPart{ExecutableCode: execCode}, nil, nil
+	}
+
 	var warnings []Warning
 	// Server tool call: Tool has Type=="provider" with serverToolType metadata
 	// OR the input ToolCallContent has a serverToolCallId.
 	serverType, isServer := serverToolTypeFromMetadata(part.ProviderMetadata)
+	sig := thoughtSignatureFromMetadata(part.ProviderMetadata)
+	hadSig := sig != ""
+
+	// Gemini 3 signs only the first standard function call in a parallel
+	// model response; subsequent unsigned standard calls in the same turn
+	// legitimately have no signature. Server tool calls do not seed this flag.
+	shouldSkipMissingSignatureMitigation := !isServer && !hadSig && modelResponseHasSignedFunctionCall != nil && *modelResponseHasSignedFunctionCall
+	if isGemini3(modelID) && !hadSig && !shouldSkipMissingSignatureMitigation {
+		sig = SkipThoughtSignatureValidator
+		warnings = append(warnings, Warning{
+			Type:    "other",
+			Feature: "thoughtSignature",
+			Message: fmt.Sprintf("injected SkipThoughtSignatureValidator sentinel for tool call %q on Gemini 3+; see https://ai.google.dev/gemini-api/docs/thought-signatures", part.ToolName),
+		})
+	}
+	if !isServer && hadSig && modelResponseHasSignedFunctionCall != nil {
+		*modelResponseHasSignedFunctionCall = true
+	}
+
 	if isServer {
 		toolCall := &internal.APIServerToolCall{
 			ToolType: serverType,
@@ -322,33 +467,73 @@ func assistantToolCallPart(modelID string, part ToolCallContent) (internal.APIPa
 			toolCall.Args = part.Input
 		}
 		wire := internal.APIPart{ToolCall: toolCall}
-		if sig := thoughtSignatureFromMetadata(part.ProviderMetadata); sig != "" {
+		if sig != "" {
 			wire.ThoughtSignature = sig
 		}
 		return wire, warnings, nil
 	}
 	fc := &internal.APIFunctionCall{Name: part.ToolName}
-	if part.ToolCallID != "" {
+	if pOpts.IncludeFunctionCallIDs && part.ToolCallID != "" {
 		fc.ID = part.ToolCallID
 	}
 	if len(part.Input) > 0 {
 		fc.Args = part.Input
 	}
 	wire := internal.APIPart{FunctionCall: fc}
-	if sig := thoughtSignatureFromMetadata(part.ProviderMetadata); sig != "" {
+	if sig != "" {
 		wire.ThoughtSignature = sig
 	}
-	// Skip-thought-signature sentinel injection for Gemini 3+ when the
-	// tool-call part has no signature at all.
-	if isGemini3(modelID) && wire.ThoughtSignature == "" {
-		wire.ThoughtSignature = SkipThoughtSignatureValidator
-		warnings = append(warnings, Warning{
-			Type:    "other",
-			Feature: "thoughtSignature",
-			Message: fmt.Sprintf("injected SkipThoughtSignatureValidator sentinel for tool call %q on Gemini 3+; see https://ai.google.dev/gemini-api/docs/thought-signatures", part.ToolName),
-		})
-	}
 	return wire, warnings, nil
+}
+
+func parseCodeExecutionInput(raw json.RawMessage) (*internal.APIExecutableCode, error) {
+	data := raw
+	if len(data) == 0 {
+		return nil, InvalidPromptError{Message: "code_execution tool call input is empty"}
+	}
+	// Handle double-encoded JSON string input (matching upstream).
+	var encoded string
+	if err := json.Unmarshal(data, &encoded); err == nil {
+		data = json.RawMessage(encoded)
+	}
+	var parsed struct {
+		Language *string `json:"language"`
+		Code     *string `json:"code"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil, InvalidPromptError{Message: fmt.Sprintf("invalid code_execution tool call input: %v", err)}
+	}
+	if parsed.Language == nil || parsed.Code == nil {
+		return nil, InvalidPromptError{Message: "code_execution tool call input requires string language and code fields"}
+	}
+	return &internal.APIExecutableCode{
+		Language: *parsed.Language,
+		Code:     *parsed.Code,
+	}, nil
+}
+
+func parseCodeExecutionOutput(val any) (*internal.APICodeExecutionResult, error) {
+	if val == nil {
+		return nil, InvalidPromptError{Message: "code_execution tool result output is nil"}
+	}
+	data, err := json.Marshal(val)
+	if err != nil {
+		return nil, InvalidPromptError{Message: fmt.Sprintf("invalid code_execution tool result output: %v", err)}
+	}
+	var parsed struct {
+		Outcome *string `json:"outcome"`
+		Output  *string `json:"output"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil, InvalidPromptError{Message: fmt.Sprintf("invalid code_execution tool result output: %v", err)}
+	}
+	if parsed.Outcome == nil || parsed.Output == nil {
+		return nil, InvalidPromptError{Message: "code_execution tool result output requires string outcome and output fields"}
+	}
+	return &internal.APICodeExecutionResult{
+		Outcome: *parsed.Outcome,
+		Output:  *parsed.Output,
+	}, nil
 }
 
 // isServerToolResponse reports whether the tool message's provider options
@@ -386,11 +571,11 @@ func hasServerToolMarker(po ProviderOptions) bool {
 	return false
 }
 
-// convertToolParts converts tool-result contents into wire parts under a
-// "user" content. Server-side results become a toolResponse part; client-side
-// results become functionResponse parts (with optional parts[] when the model
-// supports Gemini-3 multimodal responses and the output is "content" type).
-func convertToolParts(modelID string, content []ToolContent, supportsFunctionResponseParts bool) ([]internal.APIPart, []Warning, error) {
+// convertToolParts converts tool-result contents into native codeExecutionResult
+// parts (to append to the preceding "model" content) and remaining wire parts
+// (for the "user" content or server tool response).
+func convertToolParts(modelID string, content []ToolContent, supportsFunctionResponseParts bool, pOpts PromptConvertOptions, codeExecCallIDs map[string]bool) ([]internal.APIPart, []internal.APIPart, []Warning, error) {
+	var codeExecParts []internal.APIPart
 	var out []internal.APIPart
 	var warnings []Warning
 	for _, c := range content {
@@ -399,17 +584,27 @@ func convertToolParts(modelID string, content []ToolContent, supportsFunctionRes
 			warnings = append(warnings, Warning{Type: "other", Feature: fmt.Sprintf("%T", c), Message: "unrecognized tool content; dropped"})
 			continue
 		}
-		parts, ws, err := toolResultParts(modelID, tr, supportsFunctionResponseParts)
+		serverType, isServer := serverToolTypeFromMetadata(tr.ProviderOptions)
+		if tr.Output.Type == "json" && (codeExecCallIDs[tr.ToolCallID] || (isServer && serverType == "code_execution")) {
+			res, err := parseCodeExecutionOutput(tr.Output.Value)
+			if err != nil {
+				return nil, nil, warnings, err
+			}
+			codeExecParts = append(codeExecParts, internal.APIPart{CodeExecutionResult: res})
+			continue
+		}
+		parts, ws, err := toolResultParts(modelID, tr, supportsFunctionResponseParts, pOpts)
 		if err != nil {
-			return nil, append(warnings, ws...), err
+			return nil, nil, append(warnings, ws...), err
 		}
 		warnings = append(warnings, ws...)
 		out = append(out, parts...)
 	}
-	return out, warnings, nil
+	return codeExecParts, out, warnings, nil
 }
 
-func toolResultParts(modelID string, tr ToolResultContent, supportsFunctionResponseParts bool) ([]internal.APIPart, []Warning, error) {
+func toolResultParts(modelID string, tr ToolResultContent, supportsFunctionResponseParts bool, pOpts PromptConvertOptions) ([]internal.APIPart, []Warning, error) {
+	_ = modelID
 	// Server tool response? Check both ProviderOptions (caller-set) and
 	// ProviderMetadata (read-back from a prior response).
 	if serverType, isServer := serverToolTypeFromMetadata(tr.ProviderOptions); isServer {
@@ -430,109 +625,275 @@ func toolResultParts(modelID string, tr ToolResultContent, supportsFunctionRespo
 
 	// Client-side function response.
 	if supportsFunctionResponseParts && tr.Output.Type == "content" {
-		return gemini3FunctionResponseWithContent(tr)
+		return gemini3FunctionResponseWithContent(tr, pOpts)
 	}
-	return legacyFunctionResponse(tr)
+	return legacyFunctionResponse(tr, pOpts)
+}
+
+func parseBase64DataURL(value string) (*internal.APIInlineData, bool) {
+	match := base64DataURLPattern.FindStringSubmatch(value)
+	if match == nil {
+		return nil, false
+	}
+	return &internal.APIInlineData{
+		MimeType: match[1],
+		Data:     match[2],
+	}, true
+}
+
+func isFullMediaType(mt string) bool {
+	if mt == "" || strings.ContainsAny(mt, " \t\r\n") {
+		return false
+	}
+	parts := strings.SplitN(mt, "/", 2)
+	return len(parts) == 2 && parts[0] != "" && parts[1] != ""
+}
+
+func baseMediaType(mt string) string {
+	base, _, _ := strings.Cut(mt, ";")
+	return strings.ToLower(strings.TrimSpace(base))
+}
+
+func isSupportedToolResultFileURI(uri, mimeType string, pOpts PromptConvertOptions) bool {
+	if !isFullMediaType(mimeType) {
+		return false
+	}
+	if pOpts.isVertexLike() {
+		return gsURLPattern.MatchString(uri) && gcsFunctionResponseMIME[baseMediaType(mimeType)]
+	}
+	return googleFilesURLPattern.MatchString(uri)
 }
 
 // gemini3FunctionResponseWithContent splits a "content" output into
 // response.content (joined text) and functionResponse.parts[] (inlineData for
-// data-URLs, JSON-stringified text for url/file parts).
-func gemini3FunctionResponseWithContent(tr ToolResultContent) ([]internal.APIPart, []Warning, error) {
+// data payloads / base64 data URLs, fileData for supported Google Files API or
+// Vertex GCS URLs, JSON-stringified text otherwise).
+func gemini3FunctionResponseWithContent(tr ToolResultContent, pOpts PromptConvertOptions) ([]internal.APIPart, []Warning, error) {
 	partsAny, ok := tr.Output.Value.([]ContentPart)
 	if !ok {
 		// Fall back to legacy path.
-		return legacyFunctionResponse(tr)
+		return legacyFunctionResponse(tr, pOpts)
 	}
 	var textChunks []string
-	var inlineParts []internal.APIPart
+	var frParts []internal.APIPart
 	for _, p := range partsAny {
 		if p.Text != "" {
 			textChunks = append(textChunks, p.Text)
 		}
 		if p.InlineData != nil {
-			inlineParts = append(inlineParts, internal.APIPart{
+			part := internal.APIPart{
 				InlineData: &internal.APIInlineData{MimeType: p.InlineData.MimeType, Data: p.InlineData.Data},
-			})
+			}
+			frParts = append(frParts, attachFilePartOptions(part, p.ProviderOptions))
 		}
 		if p.FileData != nil {
-			// Non-data URLs are JSON-stringified as text per upstream.
-			b, _ := json.Marshal(map[string]any{"fileData": map[string]any{"fileUri": p.FileData.FileURI, "mimeType": p.FileData.MimeType}})
-			inlineParts = append(inlineParts, internal.APIPart{Text: string(b)})
+			if inline, ok := parseBase64DataURL(p.FileData.FileURI); ok {
+				part := internal.APIPart{InlineData: inline}
+				frParts = append(frParts, attachFilePartOptions(part, p.ProviderOptions))
+			} else if isSupportedToolResultFileURI(p.FileData.FileURI, p.FileData.MimeType, pOpts) {
+				part := internal.APIPart{
+					FileData: &internal.APIFileData{MimeType: p.FileData.MimeType, FileURI: p.FileData.FileURI},
+				}
+				frParts = append(frParts, attachFilePartOptions(part, p.ProviderOptions))
+			} else {
+				// Unsupported URLs are JSON-stringified as text per upstream.
+				b, _ := json.Marshal(map[string]any{"fileData": map[string]any{"fileUri": p.FileData.FileURI, "mimeType": p.FileData.MimeType}})
+				textChunks = append(textChunks, string(b))
+			}
 		}
 	}
-	resp := map[string]any{"content": strings.Join(textChunks, "\n")}
+	content := "Tool executed successfully."
+	if len(textChunks) > 0 {
+		content = strings.Join(textChunks, "\n")
+	}
+	resp := map[string]any{"content": content}
 	raw, _ := json.Marshal(resp)
 	fr := &internal.APIFunctionResponse{
 		Name:     tr.ToolCallID,
 		Response: raw,
 	}
-	if tr.ToolCallID != "" {
-		// Tool call id is used as the response name when no separate name is
-		// supplied; the API allows either but the response name is the more
-		// correct field.
+	if pOpts.IncludeFunctionCallIDs && tr.ToolCallID != "" {
+		fr.ID = tr.ToolCallID
 	}
-	if len(inlineParts) > 0 {
-		fr.Parts = inlineParts
+	if len(frParts) > 0 {
+		fr.Parts = frParts
 	}
 	return []internal.APIPart{{FunctionResponse: fr}}, nil, nil
 }
 
-// legacyFunctionResponse collapses tool-result content to a single
-// functionResponse with response.content = <text>; image data parts become
-// sibling top-level inlineData parts. This is the pre-Gemini-3 wire shape.
-func legacyFunctionResponse(tr ToolResultContent) ([]internal.APIPart, []Warning, error) {
-	// First: assemble the textual "content" summary and any image data siblings.
-	var textSummary string
-	switch tr.Output.Type {
-	case "text", "execution-denied":
-		if s, ok := tr.Output.Value.(string); ok {
-			textSummary = s
-		} else if tr.Output.Reason != "" {
-			textSummary = tr.Output.Reason
-		} else {
-			textSummary = fmt.Sprint(tr.Output.Value)
-		}
-	case "json":
-		if tr.Output.Value != nil {
-			b, err := json.Marshal(tr.Output.Value)
-			if err != nil {
-				return nil, nil, err
+// legacyFunctionResponse formats non-Gemini-3 multimodal "content" outputs as
+// sibling top-level inlineData parts (+ marker text) and functionResponse
+// parts, and formats scalar/error/json outputs under response.content or
+// response.error.
+func legacyFunctionResponse(tr ToolResultContent, pOpts PromptConvertOptions) ([]internal.APIPart, []Warning, error) {
+	if tr.Output.Type == "content" {
+		if partsAny, ok := tr.Output.Value.([]ContentPart); ok {
+			var out []internal.APIPart
+			for _, p := range partsAny {
+				if p.Text != "" {
+					resp := map[string]any{"content": p.Text}
+					raw, _ := json.Marshal(resp)
+					fr := &internal.APIFunctionResponse{
+						Name:     tr.ToolCallID,
+						Response: raw,
+					}
+					if pOpts.IncludeFunctionCallIDs && tr.ToolCallID != "" {
+						fr.ID = tr.ToolCallID
+					}
+					out = append(out, internal.APIPart{FunctionResponse: fr})
+				}
+				if p.InlineData != nil {
+					out = append(out,
+						internal.APIPart{
+							InlineData: &internal.APIInlineData{MimeType: p.InlineData.MimeType, Data: p.InlineData.Data},
+						},
+						internal.APIPart{Text: legacyFileSuccessMessage(p.InlineData.MimeType)},
+					)
+				}
+				if p.FileData != nil {
+					if inline, ok := parseBase64DataURL(p.FileData.FileURI); ok {
+						out = append(out,
+							internal.APIPart{InlineData: inline},
+							internal.APIPart{Text: legacyFileSuccessMessage(inline.MimeType)},
+						)
+					} else {
+						b, _ := json.Marshal(map[string]any{"fileData": map[string]any{"fileUri": p.FileData.FileURI, "mimeType": p.FileData.MimeType}})
+						out = append(out, internal.APIPart{Text: string(b)})
+					}
+				}
 			}
-			textSummary = string(b)
+			return out, nil, nil
 		}
-	default:
-		textSummary = ""
 	}
 
-	var out []internal.APIPart
-	resp := map[string]any{"content": textSummary}
-	raw, _ := json.Marshal(resp)
-	out = append(out, internal.APIPart{
-		FunctionResponse: &internal.APIFunctionResponse{
-			Name:     tr.ToolCallID,
-			Response: raw,
-		},
-	})
+	var resp map[string]any
+	switch tr.Output.Type {
+	case "text":
+		resp = map[string]any{"content": stringOrSprint(tr.Output.Value)}
+	case "error-text":
+		resp = map[string]any{"error": stringOrSprint(tr.Output.Value)}
+	case "execution-denied":
+		resp = map[string]any{"error": executionDeniedMessage(tr.Output)}
+	case "json":
+		val, err := serializeFunctionResponseContent(tr.Output.Value)
+		if err != nil {
+			return nil, nil, err
+		}
+		resp = map[string]any{"content": val}
+	case "error-json":
+		val, err := serializeFunctionResponseContent(tr.Output.Value)
+		if err != nil {
+			return nil, nil, err
+		}
+		resp = map[string]any{"error": val}
+	default:
+		resp = map[string]any{"content": ""}
+	}
 
-	return out, nil, nil
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		return nil, nil, err
+	}
+	fr := &internal.APIFunctionResponse{
+		Name:     tr.ToolCallID,
+		Response: raw,
+	}
+	if pOpts.IncludeFunctionCallIDs && tr.ToolCallID != "" {
+		fr.ID = tr.ToolCallID
+	}
+	return []internal.APIPart{{FunctionResponse: fr}}, nil, nil
+}
+
+func legacyFileSuccessMessage(mimeType string) string {
+	kind := "file"
+	if strings.HasPrefix(baseMediaType(mimeType), "image/") {
+		kind = "image"
+	}
+	return "Tool executed successfully and returned this " + kind + " as a response"
+}
+
+func stringOrSprint(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
+func executionDeniedMessage(out ToolResultOutput) string {
+	if out.Reason != "" {
+		return out.Reason
+	}
+	if s, ok := out.Value.(string); ok && s != "" {
+		return s
+	}
+	return "Tool call execution denied."
+}
+
+// containsJSONSchemaReference reports whether v contains a "$ref" object key.
+// Google reserves {"$ref": displayName} in structured function responses for
+// multimodal parts, so values containing "$ref" must be JSON-stringified.
+func containsJSONSchemaReference(v any) bool {
+	switch val := v.(type) {
+	case map[string]any:
+		for k, nested := range val {
+			if k == "$ref" || containsJSONSchemaReference(nested) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range val {
+			if containsJSONSchemaReference(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func serializeFunctionResponseContent(v any) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	if containsJSONSchemaReference(v) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		return string(b), nil
+	}
+	// Verify JSON-serializability and preserve structured JSON as-is.
+	if _, err := json.Marshal(v); err != nil {
+		return nil, err
+	}
+	return v, nil
 }
 
 func marshalToolResultValue(out ToolResultOutput) (json.RawMessage, bool) {
 	switch out.Type {
-	case "text", "execution-denied":
-		if s, ok := out.Value.(string); ok {
-			b, _ := json.Marshal(map[string]any{"content": s})
-			return b, true
-		}
-		if out.Reason != "" {
-			b, _ := json.Marshal(map[string]any{"content": out.Reason})
-			return b, true
-		}
-		b, _ := json.Marshal(map[string]any{"content": fmt.Sprint(out.Value)})
+	case "text":
+		b, _ := json.Marshal(map[string]any{"content": stringOrSprint(out.Value)})
+		return b, true
+	case "error-text":
+		b, _ := json.Marshal(map[string]any{"error": stringOrSprint(out.Value)})
+		return b, true
+	case "execution-denied":
+		b, _ := json.Marshal(map[string]any{"error": executionDeniedMessage(out)})
 		return b, true
 	case "json":
 		b, err := json.Marshal(out.Value)
+		if err != nil {
+			return nil, false
+		}
+		return b, true
+	case "error-json":
+		val, err := serializeFunctionResponseContent(out.Value)
+		if err != nil {
+			return nil, false
+		}
+		b, err := json.Marshal(map[string]any{"error": val})
 		if err != nil {
 			return nil, false
 		}

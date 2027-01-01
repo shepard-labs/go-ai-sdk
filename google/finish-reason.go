@@ -8,6 +8,7 @@ package google
 //	STOP (no tool calls)      → "stop"
 //	STOP (has tool calls)     → "tool-calls"
 //	MAX_TOKENS                → "length"
+//	CONTINUATION              → "length"
 //	IMAGE_SAFETY              → "content-filter"
 //	RECITATION                → "content-filter"
 //	SAFETY                    → "content-filter"
@@ -28,7 +29,7 @@ func mapGoogleFinishReason(raw string, hasToolCalls bool) FinishReason {
 		} else {
 			unified = "stop"
 		}
-	case "MAX_TOKENS":
+	case "MAX_TOKENS", "CONTINUATION":
 		unified = "length"
 	case "IMAGE_SAFETY", "RECITATION", "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII":
 		unified = "content-filter"

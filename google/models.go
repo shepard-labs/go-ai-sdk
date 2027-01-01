@@ -27,6 +27,48 @@ const (
 	ModelGemini31FlashTTSPreview = "gemini-3.1-flash-tts-preview"
 	// ModelGemini35Flash is the Gemini 3.5 Flash model.
 	ModelGemini35Flash = "gemini-3.5-flash"
+	// ModelGemini35FlashLite is the Gemini 3.5 Flash Lite model.
+	ModelGemini35FlashLite = "gemini-3.5-flash-lite"
+	// ModelGemini36Flash is the Gemini 3.6 Flash model.
+	ModelGemini36Flash = "gemini-3.6-flash"
+	// ModelGemini37Flash is the Gemini 3.7 Flash model.
+	ModelGemini37Flash = "gemini-3.7-flash"
+	// ModelGemini38Flash is the Gemini 3.8 Flash model.
+	ModelGemini38Flash = "gemini-3.8-flash"
+
+	// ---- Gemini 3.8 TTS ----
+
+	// ModelGemini38FlashTTS is the Gemini 3.8 Flash TTS model.
+	ModelGemini38FlashTTS = "gemini-3.8-flash-tts"
+	// ModelGemini38FlashLiteTTS is the Gemini 3.8 Flash Lite TTS model.
+	ModelGemini38FlashLiteTTS = "gemini-3.8-flash-lite-tts"
+
+	// ---- Gemini 4 / Helium ----
+
+	// ModelGemini4Argon is the Gemini 4 Argon model.
+	ModelGemini4Argon = "gemini-4-argon"
+	// ModelGemini4Carbon is the Gemini 4 Carbon model.
+	ModelGemini4Carbon = "gemini-4-carbon"
+	// ModelGemini4Hydrogen is the Gemini 4 Hydrogen model.
+	ModelGemini4Hydrogen = "gemini-4-hydrogen"
+	// ModelGemini4Neon is the Gemini 4 Neon model.
+	ModelGemini4Neon = "gemini-4-neon"
+	// ModelGeminiHelium is the Gemini Helium model.
+	ModelGeminiHelium = "gemini-helium"
+
+	// ---- Nano Banana ----
+
+	// ModelGeminiNanoBanana21 is the Gemini Nano Banana 2.1 model.
+	ModelGeminiNanoBanana21 = "gemini-nano-banana-2.1"
+	// ModelGeminiNanoBanana3 is the Gemini Nano Banana 3 model.
+	ModelGeminiNanoBanana3 = "gemini-nano-banana-3"
+
+	// ---- Decision ----
+
+	// ModelGeminiDecision1 is the Gemini Decision 1 model.
+	ModelGeminiDecision1 = "gemini-decision-1"
+	// ModelGeminiDecision2 is the Gemini Decision 2 model.
+	ModelGeminiDecision2 = "gemini-decision-2"
 
 	// ---- Latest aliases ----
 

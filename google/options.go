@@ -1,6 +1,9 @@
 package google
 
-import "strings"
+import (
+	"maps"
+	"strings"
+)
 
 // GoogleOptions is the recognized typed view of merged google ProviderOptions.
 // The outer key in the ProviderOptions map is "google" (see ProviderName).
@@ -10,6 +13,7 @@ type GoogleOptions struct {
 	ResponseModalities          []string
 	ThinkingConfig              *ThinkingConfig
 	CachedContent               string // "cachedContents/{id}"
+	CacheControl                *CacheControlOptions
 	StructuredOutputs           *bool
 	SafetySettings              []SafetySetting
 	AudioTimestamp              *bool
@@ -19,11 +23,17 @@ type GoogleOptions struct {
 	RetrievalConfig             *RetrievalConfig
 	StreamFunctionCallArguments *bool
 	ServiceTier                 string // "standard" | "flex" | "priority"
+	ContinuationToken           string // resumes a long-decode response
 	SharedRequestType           string // Vertex only
 	RequestType                 string // Vertex only
 	// Threshold is a top-level default safety threshold applied to every
 	// SafetySetting entry that has an empty Threshold field.
 	Threshold string
+}
+
+// CacheControlOptions configures request-level context caching behavior.
+type CacheControlOptions struct {
+	Mode string // "OFF" opts out of implicit cache writes for the request
 }
 
 // ThinkingConfig controls the model's thinking/reasoning behavior.
@@ -42,7 +52,69 @@ type SafetySetting struct {
 // ImageConfig configures image generation parameters.
 type ImageConfig struct {
 	AspectRatio string // "1:1" | "2:3" | "3:2" | ...
-	ImageSize   string // "1K" | "2K" | "4K" | "512"
+	ImageSize   string // "1K" | "2K" | "4K" | "8K" | "512"
+	Background  string // "AUTO" | "TRANSPARENT" | "OPAQUE"
+	Task        string // "UPSCALE" | "SVG_LAYERING"
+}
+
+// VideoMetadata configures segment offsets and frame sampling for video parts.
+// Keys mirror the wire shape: "startOffset", "endOffset", "fps", "contentLayers".
+type VideoMetadata = map[string]any
+
+// FilePartOptions holds per-file provider options forwarded onto Gemini
+// GenerateContent parts (including tool-result file parts).
+type FilePartOptions struct {
+	MediaResolution     map[string]any // {"level": "MEDIA_RESOLUTION_LOW" | "MEDIA_RESOLUTION_MEDIUM" | "MEDIA_RESOLUTION_HIGH"}
+	MediaProcessing     string         // "AUTO" | "AGENTIC" | "STATIC"
+	DocumentMetadata    map[string]any // startPage, endPage, contentLayers
+	SpreadsheetMetadata map[string]any // sheetIndex, visibleCells, contentLayers
+	AudioMetadata       map[string]any // startOffset, endOffset
+	VideoMetadata       map[string]any // startOffset, endOffset, fps, contentLayers
+	ImageMetadata       map[string]any // referenceType ("BASE_IMAGE" | "MASK")
+}
+
+// ParseFilePartOptions extracts per-file options from ProviderOptions, checking
+// "google" first, then "googleVertex" and "vertex" fallbacks. It returns nil when
+// no file-part option keys are present.
+func ParseFilePartOptions(po ProviderOptions) *FilePartOptions {
+	raw := mergeGoogleNamespaces(po, true)
+	if raw == nil {
+		return nil
+	}
+	out := &FilePartOptions{}
+	found := false
+	if m, ok := raw["mediaResolution"].(map[string]any); ok {
+		out.MediaResolution = maps.Clone(m)
+		found = true
+	}
+	if s, ok := raw["mediaProcessing"].(string); ok {
+		out.MediaProcessing = s
+		found = true
+	}
+	if m, ok := raw["documentMetadata"].(map[string]any); ok {
+		out.DocumentMetadata = maps.Clone(m)
+		found = true
+	}
+	if m, ok := raw["spreadsheetMetadata"].(map[string]any); ok {
+		out.SpreadsheetMetadata = maps.Clone(m)
+		found = true
+	}
+	if m, ok := raw["audioMetadata"].(map[string]any); ok {
+		out.AudioMetadata = maps.Clone(m)
+		found = true
+	}
+	if m, ok := raw["videoMetadata"].(map[string]any); ok {
+		out.VideoMetadata = maps.Clone(m)
+		found = true
+	}
+	if m, ok := raw["imageMetadata"].(map[string]any); ok {
+		out.ImageMetadata = maps.Clone(m)
+		found = true
+	}
+	if !found {
+		return nil
+	}
+	return out
 }
 
 // LatLng is a geographic coordinate pair.
@@ -85,6 +157,27 @@ type VideoModelOptions struct {
 // SpeechModelOptions is the recognized typed view of google SpeechModel ProviderOptions.
 type SpeechModelOptions struct {
 	MultiSpeakerVoiceConfig *MultiSpeakerVoiceConfig
+	// SpeechMetadata holds turn-level directions for Gemini 3.8 TTS.
+	SpeechMetadata *SpeechMetadata
+	// Turns is a structured transcript for Gemini 3.8 TTS, replacing top-level text.
+	Turns []SpeechTurn
+	// ResponseFormat optionally overrides generationConfig.responseFormat for TTS.
+	ResponseFormat map[string]any
+}
+
+// SpeechOptions is an alias for SpeechModelOptions.
+type SpeechOptions = SpeechModelOptions
+
+// SpeechMetadata carries speaker and style directions for a TTS turn.
+type SpeechMetadata struct {
+	Speaker string
+	Style   string
+}
+
+// SpeechTurn is a single structured transcript turn for Gemini 3.8 TTS.
+type SpeechTurn struct {
+	Text           string
+	SpeechMetadata *SpeechMetadata
 }
 
 // EmbeddingModelOptions is the recognized typed view of google EmbeddingModel
@@ -142,6 +235,23 @@ func googleOptionsFromProviderOptions(opts ProviderOptions, vertexLike bool) Goo
 	if v, ok := raw["cachedContent"]; ok {
 		if s, ok := v.(string); ok {
 			out.CachedContent = s
+		}
+	}
+	if v, ok := raw["cacheControl"]; ok {
+		switch cc := v.(type) {
+		case map[string]any:
+			if mode, ok := cc["mode"].(string); ok {
+				out.CacheControl = &CacheControlOptions{Mode: mode}
+			}
+		case CacheControlOptions:
+			out.CacheControl = &cc
+		case *CacheControlOptions:
+			out.CacheControl = cc
+		}
+	}
+	if v, ok := raw["continuationToken"]; ok {
+		if s, ok := v.(string); ok {
+			out.ContinuationToken = s
 		}
 	}
 	if v, ok := raw["structuredOutputs"]; ok {
