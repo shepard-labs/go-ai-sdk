@@ -9,7 +9,7 @@ import (
 
 type apiMessage struct {
 	Role             string            `json:"role"`
-	Content          any               `json:"content,omitempty"`
+	Content          any               `json:"content"`
 	Reasoning        string            `json:"reasoning,omitempty"`
 	ReasoningDetails []ReasoningDetail `json:"reasoning_details,omitempty"`
 	ToolCalls        []apiToolCall     `json:"tool_calls,omitempty"`
@@ -21,7 +21,7 @@ type apiMessage struct {
 
 type apiPart struct {
 	Type         string         `json:"type"`
-	Text         string         `json:"text,omitempty"`
+	Text         *string        `json:"text,omitempty"`
 	ImageURL     *apiURLPayload `json:"image_url,omitempty"`
 	VideoURL     *apiURLPayload `json:"video_url,omitempty"`
 	InputAudio   *apiAudio      `json:"input_audio,omitempty"`
@@ -30,14 +30,20 @@ type apiPart struct {
 }
 
 type apiURLPayload struct {
-	URL string `json:"url"`
+	URL        string `json:"url"`
+	Detail     string `json:"detail,omitempty"`
+	Processing string `json:"processing,omitempty"`
 }
-type apiAudio struct{ Data, Format string }
+type apiAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format"`
+}
 type apiFile struct {
 	Filename string `json:"filename,omitempty"`
 	FileData string `json:"file_data"`
 }
 type apiToolCall struct {
+	Index    *int            `json:"index,omitempty"`
 	ID       string          `json:"id"`
 	Type     string          `json:"type"`
 	Function apiFunctionCall `json:"function"`
@@ -53,7 +59,7 @@ func convertChatMessages(messages []Message) ([]apiMessage, error) {
 	for _, message := range messages {
 		switch msg := message.(type) {
 		case SystemMessage:
-			part := apiPart{Type: "text", Text: msg.Content}
+			part := apiPart{Type: "text", Text: new(msg.Content)}
 			if cc := cacheControlFromOptions(msg.ProviderOptions); cc != nil {
 				part.CacheControl = cc
 			}
@@ -94,7 +100,7 @@ func convertUserContent(contents []UserContent, msgCC *CacheControl) (any, error
 	for _, content := range contents {
 		switch c := content.(type) {
 		case TextContent:
-			parts = append(parts, apiPart{Type: "text", Text: c.Text, CacheControl: cacheControlFromOptions(c.ProviderOptions)})
+			parts = append(parts, apiPart{Type: "text", Text: new(c.Text), CacheControl: cacheControlFromOptions(c.ProviderOptions)})
 			lastText = len(parts) - 1
 		case FileContent:
 			part, err := fileContentPart(c)
@@ -114,18 +120,35 @@ func convertUserContent(contents []UserContent, msgCC *CacheControl) (any, error
 
 func fileContentPart(c FileContent) (apiPart, error) {
 	url, media := fileURL(c)
+	cc := cacheControlFromOptions(c.ProviderOptions)
 	if strings.HasPrefix(media, "image/") || strings.HasPrefix(url, "data:image/") || looksImageURL(url) {
-		return apiPart{Type: "image_url", ImageURL: &apiURLPayload{URL: url}}, nil
+		return apiPart{
+			Type:         "image_url",
+			ImageURL:     &apiURLPayload{URL: url, Detail: imageDetailFromOptions(c.ProviderOptions)},
+			CacheControl: cc,
+		}, nil
 	}
 	if strings.HasPrefix(media, "video/") || strings.HasPrefix(url, "data:video/") {
-		return apiPart{Type: "video_url", VideoURL: &apiURLPayload{URL: url}}, nil
+		return apiPart{
+			Type:         "video_url",
+			VideoURL:     &apiURLPayload{URL: url, Processing: videoProcessingFromOptions(c.ProviderOptions)},
+			CacheControl: cc,
+		}, nil
 	}
 	if strings.HasPrefix(media, "audio/") || strings.HasPrefix(url, "data:audio/") {
-		format := strings.TrimPrefix(media, "audio/")
+		audioMedia := media
+		if !strings.HasPrefix(audioMedia, "audio/") {
+			audioMedia = getMediaTypeFromDataURL(url, "audio/mpeg")
+		}
+		format := strings.TrimPrefix(audioMedia, "audio/")
 		if format == "mpeg" {
 			format = "mp3"
 		}
-		return apiPart{Type: "input_audio", InputAudio: &apiAudio{Data: strings.TrimPrefix(url, "data:"+media+";base64,"), Format: format}}, nil
+		return apiPart{
+			Type:         "input_audio",
+			InputAudio:   &apiAudio{Data: getBase64FromDataURL(url), Format: format},
+			CacheControl: cc,
+		}, nil
 	}
 	filename := c.Filename
 	if opts := c.ProviderOptions.OpenRouter(); opts != nil {
@@ -133,7 +156,38 @@ func fileContentPart(c FileContent) (apiPart, error) {
 			filename = v
 		}
 	}
-	return apiPart{Type: "file", File: &apiFile{Filename: filename, FileData: url}}, nil
+	if strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
+		return apiPart{Type: "file", File: &apiFile{Filename: filename, FileData: url}}, nil
+	}
+	return apiPart{Type: "file", File: &apiFile{Filename: filename, FileData: url}, CacheControl: cc}, nil
+}
+
+func imageDetailFromOptions(opts ProviderOptions) string {
+	or := opts.OpenRouter()
+	if or == nil {
+		return ""
+	}
+	detail, _ := or["imageDetail"].(string)
+	switch detail {
+	case "auto", "low", "high":
+		return detail
+	default:
+		return ""
+	}
+}
+
+func videoProcessingFromOptions(opts ProviderOptions) string {
+	or := opts.OpenRouter()
+	if or == nil {
+		return ""
+	}
+	processing, _ := or["videoProcessing"].(string)
+	switch processing {
+	case "agentic", "static":
+		return processing
+	default:
+		return ""
+	}
 }
 
 func fileURL(c FileContent) (string, string) {
@@ -157,14 +211,23 @@ func fileURL(c FileContent) (string, string) {
 func convertAssistantMessage(msg AssistantMessage, seen map[string]struct{}) (apiMessage, error) {
 	out := apiMessage{Role: "assistant", CacheControl: cacheControlFromOptions(msg.ProviderOptions)}
 	var text, reasoning strings.Builder
+	var textParts []apiPart
+	var toolCallReasoning []ReasoningDetail
+	var reasoningPartDetails []ReasoningDetail
+	hasPartCacheControl := false
 	for _, c := range msg.Content {
 		switch p := c.(type) {
 		case TextContent:
 			text.WriteString(p.Text)
+			partCC := cacheControlFromOptions(p.ProviderOptions)
+			if partCC != nil {
+				hasPartCacheControl = true
+			}
+			textParts = append(textParts, apiPart{Type: "text", Text: new(p.Text), CacheControl: partCC})
 		case ReasoningContent:
 			reasoning.WriteString(p.Text)
-			if rd, ok := reasoningDetailsFromMetadata(p.ProviderMetadata); ok {
-				out.ReasoningDetails = append(out.ReasoningDetails, filterReasoningDetails(rd, seen)...)
+			if rd, ok := reasoningDetailsFromMetadata(p.ProviderMetadata); ok && len(rd) > 0 {
+				reasoningPartDetails = append(reasoningPartDetails, rd...)
 			}
 		case ToolCallContent:
 			args, _ := json.Marshal(p.Input)
@@ -172,27 +235,39 @@ func convertAssistantMessage(msg AssistantMessage, seen map[string]struct{}) (ap
 				args = []byte("{}")
 			}
 			out.ToolCalls = append(out.ToolCalls, apiToolCall{ID: p.ToolCallID, Type: "function", Function: apiFunctionCall{Name: p.ToolName, Arguments: string(args)}})
-			if len(out.ReasoningDetails) == 0 {
-				if rd, ok := reasoningDetailsFromMetadata(p.ProviderMetadata); ok {
-					out.ReasoningDetails = append(out.ReasoningDetails, filterReasoningDetails(rd, seen)...)
+			if len(toolCallReasoning) == 0 {
+				if rd, ok := reasoningDetailsFromMetadata(p.ProviderMetadata); ok && len(rd) > 0 {
+					toolCallReasoning = rd
 				}
 			}
 		}
 	}
+	// Select reasoning_details by upstream priority BEFORE deduplicating against
+	// `seen`, so lower-priority part metadata cannot consume IDs needed by
+	// higher-priority message-level or tool-call reasoning_details.
+	var candidateDetails []ReasoningDetail
 	if rd, ok := reasoningDetailsFromOptions(msg.ProviderOptions); ok {
-		out.ReasoningDetails = filterReasoningDetails(rd, seen)
+		candidateDetails = rd
+	} else if len(toolCallReasoning) > 0 {
+		candidateDetails = toolCallReasoning
+	} else if len(reasoningPartDetails) > 0 {
+		candidateDetails = reasoningPartDetails
+	}
+	if len(candidateDetails) > 0 {
+		out.ReasoningDetails = filterReasoningDetails(candidateDetails, seen)
 	}
 	if annotations, ok := msg.ProviderOptions.OpenRouter()["annotations"]; ok {
 		out.Annotations = annotations
 	}
-	if text.Len() > 0 {
+	if hasPartCacheControl {
+		out.Content = textParts
+	} else if text.Len() > 0 {
 		out.Content = text.String()
+	} else {
+		out.Content = nil
 	}
 	if reasoning.Len() > 0 && len(out.ReasoningDetails) > 0 {
 		out.Reasoning = reasoning.String()
-	}
-	if out.Content == nil && len(out.ToolCalls) == 0 {
-		out.Content = ""
 	}
 	return out, nil
 }
@@ -218,7 +293,11 @@ func convertToolMessage(msg ToolMessage) ([]apiMessage, error) {
 			b, _ := json.Marshal(v)
 			content = string(b)
 		}
-		out = append(out, apiMessage{Role: "tool", Content: content, ToolCallID: tr.ToolCallID, Name: tr.ToolName, CacheControl: cacheControlFromOptions(tr.ProviderOptions)})
+		cc := cacheControlFromOptions(msg.ProviderOptions)
+		if cc == nil {
+			cc = cacheControlFromOptions(tr.ProviderOptions)
+		}
+		out = append(out, apiMessage{Role: "tool", Content: content, ToolCallID: tr.ToolCallID, Name: tr.ToolName, CacheControl: cc})
 	}
 	return out, nil
 }
@@ -229,13 +308,19 @@ func cacheControlFromOptions(opts ProviderOptions) *CacheControl {
 		if m == nil {
 			continue
 		}
-		for _, ccKey := range []string{"cache_control", "cacheControl"} {
+		for _, ccKey := range []string{"cacheControl", "cache_control"} {
 			if v, ok := m[ccKey]; ok {
 				switch c := v.(type) {
 				case CacheControl:
-					return &c
+					if c.Type != "" {
+						return &c
+					}
+					continue
 				case *CacheControl:
-					return c
+					if c != nil && c.Type != "" {
+						return c
+					}
+					continue
 				}
 				b, _ := json.Marshal(v)
 				var cc CacheControl
@@ -246,6 +331,19 @@ func cacheControlFromOptions(opts ProviderOptions) *CacheControl {
 		}
 	}
 	return nil
+}
+
+func cacheControlFromMetadata(md ProviderMetadata) *CacheControl {
+	if len(md) == 0 {
+		return nil
+	}
+	opts := make(ProviderOptions, len(md))
+	for k, v := range md {
+		if m, ok := v.(map[string]any); ok {
+			opts[k] = m
+		}
+	}
+	return cacheControlFromOptions(opts)
 }
 
 func reasoningDetailsFromOptions(opts ProviderOptions) ([]ReasoningDetail, bool) {

@@ -2,8 +2,10 @@
 //
 // The package is standalone and does not wrap another provider package. It
 // implements OpenRouter-specific request options, provider routing, app
-// attribution headers, BYOK headers, usage accounting, multimodal chat content,
-// embeddings, image generation through chat completions, and experimental video
+// attribution headers, BYOK headers, usage accounting, multimodal chat and
+// completion models, embeddings, dedicated image generation (including signed
+// URL responses), document reranking, audio transcription and speech synthesis,
+// Decisions API decision/evaluation models, and experimental video
 // generation/polling.
 //
 // CreateOpenRouter defaults to compatible mode, which omits strict upstream
@@ -15,4 +17,8 @@
 //
 // Video is exposed through a package-local VideoModel abstraction because the
 // repository has no shared video model interface.
+//
+// DecisionModel.Provider() returns "openrouter" (matching upstream
+// OpenRouterEvaluationModel), whereas other model types return
+// "openrouter.<modality>".
 package openrouter

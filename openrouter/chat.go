@@ -45,6 +45,9 @@ func (m *chatModel) buildBody(opts GenerateOptions, stream bool) (map[string]any
 	}
 	body := map[string]any{"model": m.modelID, "messages": messages}
 	applyChatOptions(body, m.options)
+	if r := resolveReasoning(opts.Reasoning, m.options.Reasoning, opts.ProviderOptions); r != nil {
+		body["reasoning"] = r
+	}
 	applyGenerateOverrides(body, opts)
 	if len(opts.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(opts.Tools))
@@ -75,8 +78,42 @@ func (m *chatModel) buildBody(opts GenerateOptions, stream bool) (map[string]any
 	}
 	mergeBody(body, m.provider.extraBody)
 	mergeBody(body, m.options.ExtraBody)
-	mergeOpenRouterOptions(body, opts.ProviderOptions)
+	mergeOpenRouterOptionsExcluding(body, opts.ProviderOptions, "provider")
+	applyMergedProviderRouting(
+		body,
+		[]any{
+			m.options.Provider,
+			mapValue(m.provider.extraBody, "provider"),
+			mapValue(m.options.ExtraBody, "provider"),
+		},
+		opts.ProviderOptions,
+	)
 	return body, nil
+}
+
+// resolveReasoning resolves the request's `reasoning` field from call-level
+// Reasoning and model-level ReasoningOptions, matching upstream resolveReasoning.
+//
+// Call-level reasoning replaces model-level effort/max_tokens while preserving
+// model-level enabled/exclude. It is ignored when providerOptions.openrouter
+// sets reasoning_effort, because OpenRouter rejects conflicting reasoning_effort
+// and reasoning.effort values. providerOptions.openrouter.reasoning is merged
+// later and overrides the result.
+func resolveReasoning(callReasoning ReasoningEffort, settingsReasoning *ReasoningOptions, opts ProviderOptions) *ReasoningOptions {
+	if callReasoning == "" || callReasoning == ReasoningEffortProviderDefault {
+		return settingsReasoning
+	}
+	if or := opts.OpenRouter(); or != nil {
+		if v, ok := or["reasoning_effort"]; ok && v != nil {
+			return settingsReasoning
+		}
+	}
+	out := &ReasoningOptions{Effort: callReasoning}
+	if settingsReasoning != nil {
+		out.Enabled = settingsReasoning.Enabled
+		out.Exclude = settingsReasoning.Exclude
+	}
+	return out
 }
 
 func applyChatOptions(body map[string]any, o ChatOptions) {
@@ -119,14 +156,8 @@ func applyChatOptions(body map[string]any, o ChatOptions) {
 	if o.Debug != nil {
 		body["debug"] = o.Debug
 	}
-	if o.Provider != nil {
-		body["provider"] = o.Provider
-	}
 	if o.IncludeReasoning != nil {
 		body["include_reasoning"] = *o.IncludeReasoning
-	}
-	if o.Reasoning != nil {
-		body["reasoning"] = o.Reasoning
 	}
 	if o.Usage != nil {
 		body["usage"] = o.Usage
@@ -212,8 +243,9 @@ type chatResponse struct {
 }
 
 type chatChoice struct {
-	Message      chatMessage `json:"message"`
-	FinishReason string      `json:"finish_reason"`
+	Message      chatMessage     `json:"message"`
+	FinishReason string          `json:"finish_reason"`
+	Error        *apiErrorObject `json:"error"`
 }
 
 type chatMessage struct {
@@ -249,8 +281,16 @@ func (m *chatModel) parseResponse(resp chatResponse, raw []byte, headers http.He
 		return nil, NoContentGeneratedError{Message: "OpenRouter returned no choices"}
 	}
 	choice := resp.Choices[0]
+	if choice.Error != nil {
+		return nil, buildAPICallError(200, choice.Error, "", raw, false)
+	}
 	var content []Content
-	reasoning := filterResponseReasoning(choice.Message.ReasoningDetails)
+	reasoning := make([]ReasoningDetail, 0, len(choice.Message.ReasoningDetails))
+	for _, d := range choice.Message.ReasoningDetails {
+		if d.Type != "" {
+			reasoning = append(reasoning, d)
+		}
+	}
 	if len(reasoning) > 0 {
 		for _, d := range reasoning {
 			if d.Type == "reasoning.text" && d.Text != "" {
@@ -270,8 +310,8 @@ func (m *chatModel) parseResponse(resp chatResponse, raw []byte, headers http.He
 	for i, tc := range choice.Message.ToolCalls {
 		id := m.uniqueToolID(tc.ID, seenIDs)
 		var md ProviderMetadata
-		if i == 0 && len(reasoning) > 0 {
-			md = ProviderMetadata{"openrouter": map[string]any{"reasoning_details": reasoning}}
+		if i == 0 {
+			md = ProviderMetadata{"openrouter": map[string]any{"reasoning_details": cloneReasoningDetails(reasoning)}}
 		}
 		content = append(content, ToolCallContent{ToolCallID: id, ToolName: tc.Function.Name, Input: jsonRawOrObject(tc.Function.Arguments), ProviderMetadata: md})
 	}
@@ -322,7 +362,7 @@ func messageText(v any) string {
 }
 
 func jsonRawOrObject(s string) any {
-	if s == "" {
+	if strings.TrimSpace(s) == "" {
 		return map[string]any{}
 	}
 	var v any
@@ -332,13 +372,15 @@ func jsonRawOrObject(s string) any {
 	return s
 }
 
-func filterResponseReasoning(in []ReasoningDetail) []ReasoningDetail {
-	return filterReasoningDetails(in, map[string]struct{}{})
+func cloneReasoningDetails(in []ReasoningDetail) []ReasoningDetail {
+	out := make([]ReasoningDetail, len(in))
+	copy(out, in)
+	return out
 }
 
 func hasEncrypted(in []ReasoningDetail) bool {
 	for _, d := range in {
-		if d.Type == "reasoning.encrypted" {
+		if d.Type == "reasoning.encrypted" && d.Data != "" {
 			return true
 		}
 	}
@@ -352,15 +394,9 @@ func usagePtr(u *apiUsage) Usage {
 	return standardUsage(*u)
 }
 
-func mapFinishReason(raw string, hasTools, encrypted bool) FinishReason {
-	if hasTools && encrypted && raw == "stop" {
-		return FinishReasonToolCalls
-	}
+func mapRawFinishReason(raw string) FinishReason {
 	switch raw {
 	case "stop":
-		if hasTools {
-			return FinishReasonToolCalls
-		}
 		return FinishReasonStop
 	case "length":
 		return FinishReasonLength
@@ -368,21 +404,63 @@ func mapFinishReason(raw string, hasTools, encrypted bool) FinishReason {
 		return FinishReasonContentFilter
 	case "function_call", "tool_calls":
 		return FinishReasonToolCalls
+	case "error":
+		return FinishReasonError
 	default:
-		if hasTools {
-			return FinishReasonToolCalls
-		}
 		return FinishReasonOther
 	}
 }
 
-func dataURLParts(url, fallback string) (string, string) {
-	if strings.HasPrefix(url, "data:") {
-		header, data, ok := strings.Cut(url, ",")
-		if ok {
-			media := strings.TrimPrefix(strings.TrimSuffix(header, ";base64"), "data:")
-			return media, data
-		}
+func mapFinishReason(raw string, hasTools, encrypted bool) FinishReason {
+	if hasTools && encrypted && raw == "stop" {
+		return FinishReasonToolCalls
 	}
-	return fallback, url
+	mapped := mapRawFinishReason(raw)
+	if hasTools && mapped == FinishReasonOther {
+		return FinishReasonToolCalls
+	}
+	return mapped
+}
+
+func dataURLHeader(dataURL string) (string, bool) {
+	rest, ok := strings.CutPrefix(dataURL, "data:")
+	if !ok {
+		return "", false
+	}
+	header, _, hasComma := strings.Cut(rest, ",")
+	if !hasComma {
+		return rest, true
+	}
+	return header, true
+}
+
+func getMediaTypeFromDataURL(dataURL, fallback string) string {
+	header, ok := dataURLHeader(dataURL)
+	if !ok {
+		return fallback
+	}
+	mediaType, _, _ := strings.Cut(header, ";")
+	if mediaType == "" {
+		return fallback
+	}
+	return mediaType
+}
+
+func getBase64FromDataURL(dataURL string) string {
+	header, ok := dataURLHeader(dataURL)
+	if !ok || !strings.HasSuffix(header, ";base64") {
+		return dataURL
+	}
+	if len(dataURL) <= 5+len(header)+1 {
+		return dataURL
+	}
+	payload := dataURL[5+len(header)+1:]
+	if payload == "" {
+		return dataURL
+	}
+	return payload
+}
+
+func dataURLParts(url, fallback string) (string, string) {
+	return getMediaTypeFromDataURL(url, fallback), getBase64FromDataURL(url)
 }

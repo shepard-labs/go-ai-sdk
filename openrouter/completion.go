@@ -2,8 +2,10 @@ package openrouter
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -36,8 +38,16 @@ func (m *completionModel) DoGenerate(ctx context.Context, opts GenerateOptions) 
 		return nil, NoContentGeneratedError{Message: "OpenRouter returned no completion choices"}
 	}
 	b, _ := json.Marshal(body)
-	return &GenerateResult{Content: []Content{TextContent{Text: resp.Choices[0].Text}}, FinishReason: mapFinishReason(resp.Choices[0].FinishReason, false, false), Usage: usagePtr(resp.Usage), ProviderMetadata: providerMetadata(resp.Provider, resp.Usage, nil, nil), Request: RequestMetadata{Body: b}, Response: ResponseMetadata{ID: resp.ID, ModelID: resp.Model, Headers: h, RawBody: raw}}, nil
+	return &GenerateResult{
+		Content:          []Content{TextContent{Text: resp.Choices[0].Text}},
+		FinishReason:     mapFinishReason(resp.Choices[0].FinishReason, false, false),
+		Usage:            usagePtr(resp.Usage),
+		ProviderMetadata: providerMetadata(resp.Provider, resp.Usage, nil, nil),
+		Request:          RequestMetadata{Body: b},
+		Response:         ResponseMetadata{ID: resp.ID, ModelID: resp.Model, Headers: h, RawBody: raw},
+	}, nil
 }
+
 func (m *completionModel) DoStream(ctx context.Context, opts StreamOptions) (*StreamResult, error) {
 	body, err := m.buildBody(opts.GenerateOptions, true)
 	if err != nil {
@@ -60,10 +70,20 @@ func (m *completionModel) DoStream(ctx context.Context, opts StreamOptions) (*St
 		return nil, parseAPIError(resp.StatusCode, raw)
 	}
 	ch := make(chan StreamPart, 32)
-	go m.consumeCompletionStream(resp.Body, ch, opts.IncludeRawChunks)
+	go m.consumeCompletionStream(ctx, resp.Body, ch, opts.IncludeRawChunks)
 	return &StreamResult{Stream: ch, Parts: ch, Request: RequestMetadata{Body: rb}, Response: &StreamResponse{Headers: resp.Header}}, nil
 }
+
 func (m *completionModel) buildBody(opts GenerateOptions, stream bool) (map[string]any, error) {
+	if m.modelID == "" {
+		return nil, ErrMissingModelID
+	}
+	if len(opts.Tools) > 0 {
+		return nil, UnsupportedFunctionalityError{Message: "tools"}
+	}
+	if opts.ToolChoice.Type == "required" || opts.ToolChoice.Type == "tool" || opts.ToolChoice.Type == "function" {
+		return nil, UnsupportedFunctionalityError{Message: "toolChoice"}
+	}
 	prompt, err := completionPrompt(opts.Messages)
 	if err != nil {
 		return nil, err
@@ -71,6 +91,16 @@ func (m *completionModel) buildBody(opts GenerateOptions, stream bool) (map[stri
 	body := map[string]any{"model": m.modelID, "prompt": prompt}
 	if len(m.options.Models) > 0 {
 		body["models"] = m.options.Models
+	}
+	if len(m.options.LogitBias) > 0 {
+		body["logit_bias"] = m.options.LogitBias
+	}
+	if m.options.Logprobs != nil {
+		if m.options.Logprobs.Top != nil {
+			body["logprobs"] = *m.options.Logprobs.Top
+		} else if m.options.Logprobs.Enabled != nil && *m.options.Logprobs.Enabled {
+			body["logprobs"] = 0
+		}
 	}
 	if m.options.Suffix != "" {
 		body["suffix"] = m.options.Suffix
@@ -81,8 +111,26 @@ func (m *completionModel) buildBody(opts GenerateOptions, stream bool) (map[stri
 	if m.options.IncludeReasoning != nil {
 		body["include_reasoning"] = *m.options.IncludeReasoning
 	}
-	if m.options.Reasoning != nil {
-		body["reasoning"] = m.options.Reasoning
+	if r := resolveReasoning(opts.Reasoning, m.options.Reasoning, opts.ProviderOptions); r != nil {
+		body["reasoning"] = r
+	}
+	if m.options.Temperature != nil {
+		body["temperature"] = *m.options.Temperature
+	}
+	if m.options.TopP != nil {
+		body["top_p"] = *m.options.TopP
+	}
+	if m.options.TopK != nil {
+		body["top_k"] = *m.options.TopK
+	}
+	if m.options.FrequencyPenalty != nil {
+		body["frequency_penalty"] = *m.options.FrequencyPenalty
+	}
+	if m.options.PresencePenalty != nil {
+		body["presence_penalty"] = *m.options.PresencePenalty
+	}
+	if m.options.MaxTokens != nil {
+		body["max_tokens"] = *m.options.MaxTokens
 	}
 	applyGenerateOverrides(body, opts)
 	if stream {
@@ -93,9 +141,18 @@ func (m *completionModel) buildBody(opts GenerateOptions, stream bool) (map[stri
 	}
 	mergeBody(body, m.provider.extraBody)
 	mergeBody(body, m.options.ExtraBody)
-	mergeOpenRouterOptions(body, opts.ProviderOptions)
+	mergeOpenRouterOptionsExcluding(body, opts.ProviderOptions, "provider")
+	applyMergedProviderRouting(
+		body,
+		[]any{
+			mapValue(m.provider.extraBody, "provider"),
+			mapValue(m.options.ExtraBody, "provider"),
+		},
+		opts.ProviderOptions,
+	)
 	return body, nil
 }
+
 func completionPrompt(messages []Message) (string, error) {
 	var b strings.Builder
 	for i, msg := range messages {
@@ -129,6 +186,7 @@ func completionPrompt(messages []Message) (string, error) {
 	}
 	return strings.TrimSuffix(b.String(), "\n"), nil
 }
+
 func textOnlyUser(in []UserContent) (string, error) {
 	var b strings.Builder
 	for _, c := range in {
@@ -140,6 +198,7 @@ func textOnlyUser(in []UserContent) (string, error) {
 	}
 	return b.String(), nil
 }
+
 func assistantText(in []AssistantContent) string {
 	var b strings.Builder
 	for _, c := range in {
@@ -163,55 +222,101 @@ type completionResponse struct {
 	Usage *apiUsage `json:"usage"`
 }
 
-func (m *completionModel) consumeCompletionStream(r io.ReadCloser, ch chan<- StreamPart, raw bool) {
+func (m *completionModel) consumeCompletionStream(ctx context.Context, r io.ReadCloser, ch chan<- StreamPart, raw bool) {
 	defer close(ch)
 	defer r.Close()
-	var usage *apiUsage
-	finish := FinishReasonOther
-	id := m.provider.nextID()
-	parseSSE(r, func(ev sseEvent) error {
+
+	if !sendStreamPart(ctx, ch, StreamStart{}) {
+		return
+	}
+
+	var (
+		usage                *apiUsage
+		provider             string
+		openrouterResponseID string
+		textID               string
+		finish               = FinishReasonOther
+	)
+
+	err := parseSSE(r, func(ev sseEvent) error {
 		if ev.Data == "[DONE]" {
 			return nil
 		}
 		if raw {
-			ch <- StreamRaw{Chunk: ev.Data}
+			if !sendStreamPart(ctx, ch, StreamRaw{Chunk: ev.Data}) {
+				return errStreamAborted
+			}
 		}
 		var c completionChunk
 		if err := json.Unmarshal([]byte(ev.Data), &c); err != nil {
-			ch <- StreamError{Err: err}
+			if !sendStreamPart(ctx, ch, StreamError{Err: InvalidResponseDataError{Message: err.Error()}}) {
+				return errStreamAborted
+			}
 			finish = FinishReasonError
 			return nil
 		}
 		if c.Error != nil {
-			ch <- StreamError{Err: &APICallError{StatusCode: 200, Message: c.Error.Message}}
+			if !sendStreamPart(ctx, ch, StreamError{Err: buildAPICallError(200, c.Error, "", []byte(ev.Data), false)}) {
+				return errStreamAborted
+			}
 			finish = FinishReasonError
 			return nil
+		}
+		if c.Provider != "" {
+			provider = c.Provider
+		}
+		if c.ID != "" {
+			openrouterResponseID = c.ID
 		}
 		if c.Usage != nil {
 			usage = c.Usage
 		}
 		if len(c.Choices) > 0 {
-			if c.Choices[0].Text != "" {
-				ch <- StreamTextStart{ID: id}
-				ch <- StreamTextDelta{ID: id, Delta: c.Choices[0].Text}
-			}
 			if c.Choices[0].FinishReason != "" {
-				finish = mapFinishReason(c.Choices[0].FinishReason, false, false)
+				finish = mapRawFinishReason(c.Choices[0].FinishReason)
+			}
+			if c.Choices[0].Text != "" {
+				if textID == "" {
+					textID = cmp.Or(openrouterResponseID, m.provider.nextID(), "0")
+					if !sendStreamPart(ctx, ch, StreamTextStart{ID: textID}) {
+						return errStreamAborted
+					}
+				}
+				if !sendStreamPart(ctx, ch, StreamTextDelta{ID: textID, Delta: c.Choices[0].Text}) {
+					return errStreamAborted
+				}
 			}
 		}
 		return nil
 	})
-	ch <- StreamTextEnd{ID: id}
-	ch <- StreamFinish{FinishReason: finish, Usage: usagePtr(usage), ProviderMetadata: providerMetadata("", usage, nil, nil)}
+	if errors.Is(err, errStreamAborted) {
+		return
+	}
+	if err != nil {
+		if !sendStreamPart(ctx, ch, StreamError{Err: err}) {
+			return
+		}
+		finish = FinishReasonError
+	}
+	if textID != "" {
+		if !sendStreamPart(ctx, ch, StreamTextEnd{ID: textID}) {
+			return
+		}
+	}
+	sendStreamPart(ctx, ch, StreamFinish{
+		FinishReason:     finish,
+		Usage:            usagePtr(usage),
+		ProviderMetadata: providerMetadata(provider, usage, nil, nil),
+	})
 }
 
 type completionChunk struct {
-	Choices []struct {
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	Choices  []struct {
 		Text         string `json:"text"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *apiUsage `json:"usage"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
+	Usage *apiUsage       `json:"usage"`
+	Error *apiErrorObject `json:"error"`
 }

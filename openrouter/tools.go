@@ -130,11 +130,17 @@ func mapTool(t Tool) (map[string]any, error) {
 	} else {
 		fn["parameters"] = map[string]any{}
 	}
+	if t.Strict != nil {
+		fn["strict"] = *t.Strict
+	}
 	tool := map[string]any{"type": "function", "function": fn}
 	if opts, ok := t.ProviderOptions["openrouter"].(map[string]any); ok {
 		if v, ok := opts["eager_input_streaming"]; ok {
 			tool["eager_input_streaming"] = v
 		}
+	}
+	if cc := cacheControlFromMetadata(t.ProviderOptions); cc != nil {
+		tool["cache_control"] = cc
 	}
 	return tool, nil
 }

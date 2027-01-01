@@ -12,11 +12,20 @@ type Provider interface {
 	LanguageModel(modelID string, opts ...ChatOptions) LanguageModel
 	Chat(modelID string, opts ...ChatOptions) LanguageModel
 	Completion(modelID string, opts ...CompletionOptions) LanguageModel
+	EmbeddingModel(modelID string, opts ...EmbeddingOptions) EmbeddingModel
 	TextEmbeddingModel(modelID string, opts ...EmbeddingOptions) EmbeddingModel
 	Embedding(modelID string, opts ...EmbeddingOptions) EmbeddingModel
 	ImageModel(modelID string, opts ...ImageOptions) ImageModel
 	Image(modelID string, opts ...ImageOptions) ImageModel
+	RerankingModel(modelID string, opts ...RerankingOptions) RerankingModel
+	Reranking(modelID string, opts ...RerankingOptions) RerankingModel
 	VideoModel(modelID string, opts ...VideoOptions) VideoModel
+	TranscriptionModel(modelID string, opts ...TranscriptionOptions) TranscriptionModel
+	Transcription(modelID string, opts ...TranscriptionOptions) TranscriptionModel
+	SpeechModel(modelID string, opts ...SpeechOptions) SpeechModel
+	Speech(modelID string, opts ...SpeechOptions) SpeechModel
+	DecisionModel(modelID string, opts ...DecisionOptions) DecisionModel
+	EvaluationModel(modelID string, opts ...EvaluationOptions) EvaluationModel
 	Tools() Tools
 	Name() string
 	Err() error
@@ -42,6 +51,8 @@ type ImageModel interface {
 	ModelID() string
 	Provider() string
 	MaxImagesPerCall() int
+	SupportsFileInputs() *bool
+	SupportsMaskInputs() *bool
 	DoGenerate(ctx context.Context, opts ImageGenerateOptions) (*ImageGenerateResult, error)
 }
 
@@ -163,6 +174,7 @@ type GenerateOptions struct {
 	MaxTokens        *int
 	Seed             *int
 	Stop             []string
+	Reasoning        ReasoningEffort
 	Headers          http.Header
 	ProviderOptions  ProviderOptions
 }
@@ -193,6 +205,7 @@ type StreamResponse struct {
 	Headers http.Header
 }
 
+type StreamStart struct{ Warnings []Warning }
 type StreamRaw struct{ Chunk any }
 type StreamResponseMetadata struct{ ID, ModelID string }
 type StreamReasoningStart struct{ ID string }
@@ -217,6 +230,7 @@ type StreamFinish struct {
 }
 type StreamError struct{ Err error }
 
+func (StreamStart) IsStreamPart()            {}
 func (StreamRaw) IsStreamPart()              {}
 func (StreamResponseMetadata) IsStreamPart() {}
 func (StreamReasoningStart) IsStreamPart()   {}
@@ -298,6 +312,7 @@ type ToolChoice struct {
 
 type EmbedOptions struct {
 	Values          []string
+	Dimensions      *int
 	Headers         http.Header
 	ProviderOptions ProviderOptions
 }
@@ -340,7 +355,9 @@ type ImageGenerateResult struct {
 // ImageData contains an encoded generated image and its reported media type.
 type ImageData struct {
 	Base64    string
+	URL       string
 	MediaType string
+	ExpiresAt int64
 }
 
 type ImageUsage struct {

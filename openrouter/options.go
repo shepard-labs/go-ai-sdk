@@ -6,12 +6,12 @@ import (
 )
 
 const (
-	Version                    = "2.9.0"
+	Version                    = "3.1.0"
 	defaultBaseURL             = "https://openrouter.ai/api/v1"
 	defaultMaxResponseBodySize = int64(16 << 20)
 	defaultMaxErrorBodySize    = int64(1 << 20)
 	defaultMaxEmbeddings       = 2048
-	defaultMaxImages           = 1
+	defaultMaxImages           = 10
 	defaultMaxVideos           = 1
 )
 
@@ -25,6 +25,7 @@ const (
 type ProviderSettings struct {
 	BaseURL               string
 	BaseUrl               string // deprecated alias
+	DecisionsBaseURL      string
 	APIKey                string
 	Headers               http.Header
 	Fetch                 Fetcher
@@ -88,12 +89,14 @@ type ReasoningOptions struct {
 type ReasoningEffort string
 
 const (
-	ReasoningEffortXHigh   ReasoningEffort = "xhigh"
-	ReasoningEffortHigh    ReasoningEffort = "high"
-	ReasoningEffortMedium  ReasoningEffort = "medium"
-	ReasoningEffortLow     ReasoningEffort = "low"
-	ReasoningEffortMinimal ReasoningEffort = "minimal"
-	ReasoningEffortNone    ReasoningEffort = "none"
+	ReasoningEffortMax             ReasoningEffort = "max"
+	ReasoningEffortXHigh           ReasoningEffort = "xhigh"
+	ReasoningEffortHigh            ReasoningEffort = "high"
+	ReasoningEffortMedium          ReasoningEffort = "medium"
+	ReasoningEffortLow             ReasoningEffort = "low"
+	ReasoningEffortMinimal         ReasoningEffort = "minimal"
+	ReasoningEffortNone            ReasoningEffort = "none"
+	ReasoningEffortProviderDefault ReasoningEffort = "provider-default"
 )
 
 type UsageOptions struct {

@@ -15,6 +15,7 @@ type apiUsage struct {
 	CostDetails struct {
 		UpstreamInferenceCost float64 `json:"upstream_inference_cost,omitempty"`
 	} `json:"cost_details,omitempty"`
+	IsByok *bool `json:"is_byok,omitempty"`
 }
 
 func standardUsage(u apiUsage) Usage {
@@ -49,6 +50,7 @@ func openRouterUsage(u apiUsage) OpenRouterUsageAccounting {
 		TotalTokens:           total,
 		Cost:                  u.Cost,
 		UpstreamInferenceCost: u.CostDetails.UpstreamInferenceCost,
+		IsByok:                u.IsByok,
 		Raw:                   u,
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -15,9 +16,13 @@ var OpenRouter Provider = CreateOpenRouter(ProviderSettings{Compatibility: Compa
 
 type openRouterProvider struct {
 	baseURL               string
+	decisionsBaseURL      string
 	apiKey                string
 	headers               http.Header
 	fetch                 Fetcher
+	usesDefaultFetch      bool
+	imageClientOnce       sync.Once
+	imageClient           Fetcher
 	generateID            IDGenerator
 	logger                Logger
 	retry                 RetryOptions
@@ -43,8 +48,14 @@ func CreateOpenRouter(settings ProviderSettings) Provider {
 	if compat == "" {
 		compat = CompatibilityCompatible
 	}
+	baseURL := strings.TrimRight(base, "/")
+	decisionsBase := strings.TrimRight(settings.DecisionsBaseURL, "/")
+	if decisionsBase == "" {
+		decisionsBase = deriveDecisionsBaseURL(baseURL)
+	}
 	p := &openRouterProvider{
-		baseURL:               strings.TrimRight(base, "/"),
+		baseURL:               baseURL,
+		decisionsBaseURL:      decisionsBase,
 		apiKey:                settings.APIKey,
 		headers:               cloneHeader(settings.Headers),
 		fetch:                 settings.Fetch,
@@ -61,6 +72,7 @@ func CreateOpenRouter(settings ProviderSettings) Provider {
 	}
 	if p.fetch == nil {
 		p.fetch = defaultHTTPClient()
+		p.usesDefaultFetch = true
 	}
 	if p.generateID == nil {
 		p.generateID = randomID
@@ -86,6 +98,7 @@ func (p *openRouterProvider) Chat(modelID string, opts ...ChatOptions) LanguageM
 	var opt ChatOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+		opt.ExtraBody = cloneMap(opt.ExtraBody)
 	}
 	return &chatModel{provider: p, modelID: modelID, options: opt}
 }
@@ -94,8 +107,13 @@ func (p *openRouterProvider) Completion(modelID string, opts ...CompletionOption
 	var opt CompletionOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+		opt.ExtraBody = cloneMap(opt.ExtraBody)
 	}
 	return &completionModel{provider: p, modelID: modelID, options: opt}
+}
+
+func (p *openRouterProvider) EmbeddingModel(modelID string, opts ...EmbeddingOptions) EmbeddingModel {
+	return p.Embedding(modelID, opts...)
 }
 
 func (p *openRouterProvider) TextEmbeddingModel(modelID string, opts ...EmbeddingOptions) EmbeddingModel {
@@ -106,6 +124,7 @@ func (p *openRouterProvider) Embedding(modelID string, opts ...EmbeddingOptions)
 	var opt EmbeddingOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+		opt.ExtraBody = cloneMap(opt.ExtraBody)
 	}
 	return &embeddingModel{provider: p, modelID: modelID, options: opt}
 }
@@ -118,16 +137,66 @@ func (p *openRouterProvider) Image(modelID string, opts ...ImageOptions) ImageMo
 	var opt ImageOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+		opt.ExtraBody = cloneMap(opt.ExtraBody)
 	}
 	return &imageModel{provider: p, modelID: modelID, options: opt}
+}
+
+func (p *openRouterProvider) RerankingModel(modelID string, opts ...RerankingOptions) RerankingModel {
+	return p.Reranking(modelID, opts...)
+}
+
+func (p *openRouterProvider) Reranking(modelID string, opts ...RerankingOptions) RerankingModel {
+	var opt RerankingOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	return newRerankingModel(p, modelID, opt)
 }
 
 func (p *openRouterProvider) VideoModel(modelID string, opts ...VideoOptions) VideoModel {
 	var opt VideoOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+		opt.ExtraBody = cloneMap(opt.ExtraBody)
 	}
 	return &videoModel{provider: p, modelID: modelID, options: opt}
+}
+
+func (p *openRouterProvider) TranscriptionModel(modelID string, opts ...TranscriptionOptions) TranscriptionModel {
+	return p.Transcription(modelID, opts...)
+}
+
+func (p *openRouterProvider) Transcription(modelID string, opts ...TranscriptionOptions) TranscriptionModel {
+	var opt TranscriptionOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	return newTranscriptionModel(p, modelID, opt)
+}
+
+func (p *openRouterProvider) SpeechModel(modelID string, opts ...SpeechOptions) SpeechModel {
+	return p.Speech(modelID, opts...)
+}
+
+func (p *openRouterProvider) Speech(modelID string, opts ...SpeechOptions) SpeechModel {
+	var opt SpeechOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	return newSpeechModel(p, modelID, opt)
+}
+
+func (p *openRouterProvider) DecisionModel(modelID string, opts ...DecisionOptions) DecisionModel {
+	var opt DecisionOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	return newDecisionModel(p, modelID, opt)
+}
+
+func (p *openRouterProvider) EvaluationModel(modelID string, opts ...EvaluationOptions) EvaluationModel {
+	return p.DecisionModel(modelID, opts...)
 }
 
 func (p *openRouterProvider) Tools() Tools { return Tools{} }
@@ -212,6 +281,13 @@ func defaultHTTPClient() *http.Client {
 	transport.ExpectContinueTimeout = time.Second
 	transport.ResponseHeaderTimeout = 2 * time.Minute
 	return &http.Client{Transport: transport}
+}
+
+func deriveDecisionsBaseURL(baseURL string) string {
+	if prefix, ok := strings.CutSuffix(baseURL, "/v1"); ok {
+		return prefix + "/alpha"
+	}
+	return ""
 }
 
 func maxPositiveOrDefault(value, fallback int64) int64 {
